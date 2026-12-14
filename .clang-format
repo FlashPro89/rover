@@ -1,0 +1,46 @@
+---
+Language: Cpp
+BasedOnStyle: Microsoft
+
+# Indentation and tabs (Epic Games coding standard)
+UseTab: Always
+IndentWidth: 4
+TabWidth: 4
+ContinuationIndentWidth: 4
+
+# Maximum line length
+ColumnLimit: 120
+
+# Braces always on a new line (Allman style)
+BreakBeforeBraces: Allman
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+
+# Pointers and references aligned to the type (FVector* Ptr, const FString& Name)
+PointerAlignment: Left
+ReferenceAlignment: Left
+
+# Access modifier indentation (public:, protected:, private:)
+AccessModifierOffset: -4
+
+# Spaces and parentheses in control statements
+SpaceBeforeParens: ControlStatements
+SpaceInEmptyParentheses: false
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+SpacesInAngles: false
+
+# Disable include sorting (critical to keep *.generated.h last in UE5)
+SortIncludes: Never
+
+# Constructor initializers and template formatting
+BreakConstructorInitializers: BeforeColon
+ConstructorInitializerIndentWidth: 4
+AlwaysBreakTemplateDeclarations: Yes
+
+# Comment and binary operator alignment
+AlignTrailingComments: true
+BreakBeforeBinaryOperators: None
+...

@@ -1,0 +1,20 @@
+# Unreal Engine generated & binary directories
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+Content/
+Config/
+
+# IDE & Git files
+.git/
+.vs/
+.vscode/
+.idea/
+*.sln
+*.vcxproj*
+*.uproject
+*.opensdf
+*.sdf
+*.db

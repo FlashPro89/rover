@@ -1,0 +1,47 @@
+# Unreal Engine generated directories
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+
+# Compiled binaries and debug symbols
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.so
+*.dylib
+*.app
+
+# Visual Studio / Rider / VS Code generated files
+.vs/
+.vscode/
+.idea/
+*.sln
+*.slnx
+*.suo
+*.opensdf
+*.sdf
+*.vsconfig
+*.VC.db
+*.VC.opendb
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.code-workspace
+
+# Unreal Build Tool / Logs / Crash reports
+*.log
+*.tlog
+*.lastbuildstate
+*.unsuccessfulbuild
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Optional: heavy third-party asset packs (put downloaded Fab assets here so Git stays < 20 MB)
+Content/ExternalAssets/
