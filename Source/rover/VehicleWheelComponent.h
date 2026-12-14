@@ -113,9 +113,18 @@ public:
 	/** Brake torque command for this frame, N*m per wheel. */
 	void SetBrakeTorque(float NewtonMeters);
 
-	float GetAngularVelocity() const { return WheelAngularVelocity; }
-	bool IsGrounded() const { return bIsGrounded; }
-	float GetNormalLoad() const { return NormalLoadN; }
+	float GetAngularVelocity() const
+	{
+		return WheelAngularVelocity;
+	}
+	bool IsGrounded() const
+	{
+		return bIsGrounded;
+	}
+	float GetNormalLoad() const
+	{
+		return NormalLoadN;
+	}
 
 	/** Current spring compression in cm (may exceed the travel inside the bump-stop zone). */
 	float GetCompressionCm() const;
@@ -149,7 +158,8 @@ public:
 	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin. */
 	void UpdateVisualTransform(float DeltaTime);
 
-	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType,
+							   FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
 	/** Effective config: WheelConfig when set, otherwise the GC-safe cached transient default. */
@@ -164,8 +174,8 @@ private:
 
 	// Contact data cached on the game thread by UpdateSuspensionSweep().
 	bool bSweepHitCached = false;
-	FVector CachedImpactPoint = FVector::ZeroVector;  // world space contact point
-	FVector CachedImpactNormal = FVector::UpVector;   // world space contact normal
+	FVector CachedImpactPoint = FVector::ZeroVector; // world space contact point
+	FVector CachedImpactNormal = FVector::UpVector;	 // world space contact normal
 	TWeakObjectPtr<UPhysicalMaterial> CachedPhysMaterial;
 
 	// Chassis-relative geometry cached by UpdateSuspensionSweep() and re-applied to the

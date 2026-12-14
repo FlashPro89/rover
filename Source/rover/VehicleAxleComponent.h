@@ -46,7 +46,8 @@ public:
 	// ------------------------------------------------------------------
 
 	/** Distance between the left and right wheel hardpoints, cm (wheels are placed at +/- half of it). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Geometry", meta = (ClampMin = "10", UIMin = "100", UIMax = "400", Units = "cm"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Geometry",
+			  meta = (ClampMin = "10", UIMin = "100", UIMax = "400", Units = "cm"))
 	float TrackWidthCm = 160.f;
 
 	// ------------------------------------------------------------------
@@ -54,11 +55,13 @@ public:
 	// ------------------------------------------------------------------
 
 	/** 0 = fully independent, 0.1-0.4 = anti-roll bar transfer, 0.8-1.0 = solid axle beam. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Suspension", meta = (ClampMin = "0", ClampMax = "1", UIMin = "0", UIMax = "1"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Suspension",
+			  meta = (ClampMin = "0", ClampMax = "1", UIMin = "0", UIMax = "1"))
 	float AxleDependency = 0.2f;
 
 	/** Anti-roll bar rate: force per cm of left/right compression difference, N/cm. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Suspension", meta = (ClampMin = "0", UIMin = "0", UIMax = "20000"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Suspension",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20000"))
 	float AntiRollBarStiffnessNPerCm = 1200.f;
 
 	// ------------------------------------------------------------------
@@ -66,11 +69,13 @@ public:
 	// ------------------------------------------------------------------
 
 	/** Max steer angle, degrees. 0 makes the axle non-steerable. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Steering", meta = (ClampMin = "0", ClampMax = "60", UIMin = "0", UIMax = "60", Units = "deg"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Steering",
+			  meta = (ClampMin = "0", ClampMax = "60", UIMin = "0", UIMax = "60", Units = "deg"))
 	float MaxSteerAngleDeg = 0.f;
 
 	/** 0 = parallel steering, 1 = full Ackermann geometry. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Steering", meta = (ClampMin = "0", ClampMax = "1", UIMin = "0", UIMax = "1"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Steering",
+			  meta = (ClampMin = "0", ClampMax = "1", UIMin = "0", UIMax = "1"))
 	float AckermannFactor = 0.6f;
 
 	// ------------------------------------------------------------------
@@ -117,9 +122,18 @@ public:
 	float GetAverageAngularVelocity() const;
 
 	int32 GetGroundedWheelCount() const;
-	bool IsSteerable() const { return MaxSteerAngleDeg > KINDA_SMALL_NUMBER; }
-	bool IsDriven() const { return bDriven; }
-	bool UsesHandbrake() const { return bHandbrakeAxle; }
+	bool IsSteerable() const
+	{
+		return MaxSteerAngleDeg > KINDA_SMALL_NUMBER;
+	}
+	bool IsDriven() const
+	{
+		return bDriven;
+	}
+	bool UsesHandbrake() const
+	{
+		return bHandbrakeAxle;
+	}
 
 	void SetTelemetryEnabled(bool bEnabled);
 

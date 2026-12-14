@@ -90,8 +90,14 @@ public:
 	/** @param Value smoothed throttle input: 0..1 forward, negative values request reverse. */
 	void SetThrottle(float Value);
 
-	float GetThrottle() const { return CurrentThrottle; }
-	float GetRPM() const { return CurrentRPM; }
+	float GetThrottle() const
+	{
+		return CurrentThrottle;
+	}
+	float GetRPM() const
+	{
+		return CurrentRPM;
+	}
 
 	void ToggleLowRange();
 	void SetLowRange(bool bEnabled);

@@ -12,17 +12,17 @@
 
 namespace
 {
-	// UE5 native unit conversions: 1 N = 100 kg*cm/s^2, 1 N*m = 10000 kg*cm^2/s^2.
-	constexpr float NewtonsToNative = 100.0f;
-	// Torque[N*m] -> force[N] at a radius in cm: F = T * 100 / R.
-	constexpr float NewtonMetersPerCmToNewtons = 100.0f;
-	// Force[N] -> torque[N*m] at a radius in cm: T = F * R / 100.
-	constexpr float NewtonsPerCmToNewtonMeters = 0.01f;
-	// Kinematic coupling binding the spin to the rolling speed while within the traction limit.
-	constexpr float RollingCouplingRate = 12.0f;
-	// Deadzone (cm/s) that smooths the brake direction sign around a standstill.
-	constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
-}
+// UE5 native unit conversions: 1 N = 100 kg*cm/s^2, 1 N*m = 10000 kg*cm^2/s^2.
+constexpr float NewtonsToNative = 100.0f;
+// Torque[N*m] -> force[N] at a radius in cm: F = T * 100 / R.
+constexpr float NewtonMetersPerCmToNewtons = 100.0f;
+// Force[N] -> torque[N*m] at a radius in cm: T = F * R / 100.
+constexpr float NewtonsPerCmToNewtonMeters = 0.01f;
+// Kinematic coupling binding the spin to the rolling speed while within the traction limit.
+constexpr float RollingCouplingRate = 12.0f;
+// Deadzone (cm/s) that smooths the brake direction sign around a standstill.
+constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
+} // namespace
 
 UVehicleWheelComponent::UVehicleWheelComponent()
 {
@@ -117,7 +117,7 @@ const UVehicleWheelData& UVehicleWheelComponent::GetEffectiveConfig() const
 	// The cached default is always created on the game thread (EnsureDefaultConfig), so the
 	// physics thread only ever reads it; the CDO is the last-resort read-only fallback.
 	return WheelConfig ? *WheelConfig
-		: (CachedWheelDefaults ? *CachedWheelDefaults : *GetMutableDefault<UVehicleWheelData>());
+					   : (CachedWheelDefaults ? *CachedWheelDefaults : *GetMutableDefault<UVehicleWheelData>());
 }
 
 void UVehicleWheelComponent::CachePhysicalMaterial(UPhysicalMaterial* PhysMaterial)
@@ -129,8 +129,8 @@ void UVehicleWheelComponent::CachePhysicalMaterial(UPhysicalMaterial* PhysMateri
 		SurfaceFriction = FMath::Max(PhysMaterial->Friction, 0.05f);
 		const UVehicleWheelData& Cfg = GetEffectiveConfig();
 		RollingResistance = Cfg.RollingResistanceCurve
-			? FMath::Max(Cfg.RollingResistanceCurve->GetFloatValue(PhysMaterial->Friction), 0.f)
-			: 1.f;
+								? FMath::Max(Cfg.RollingResistanceCurve->GetFloatValue(PhysMaterial->Friction), 0.f)
+								: 1.f;
 	}
 	else
 	{
@@ -173,7 +173,8 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 
 	// Steering is a yaw about the suspension axis: it only rotates the wheel forward direction.
 	const FQuat SteeredQuat = ComponentQuat * FQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
-	WheelForwardChassisLocal = RootTM.InverseTransformVectorNoScale(SteeredQuat.RotateVector(FVector::ForwardVector)).GetSafeNormal();
+	WheelForwardChassisLocal =
+		RootTM.InverseTransformVectorNoScale(SteeredQuat.RotateVector(FVector::ForwardVector)).GetSafeNormal();
 
 	// ---------------------------------------------------------------
 	// Shape sweep: the shape represents the tire footprint, so curbs,
@@ -188,7 +189,8 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 	{
 		// FCollisionShape capsules are aligned along their local X; rotate the shape onto
 		// the wheel spin axis (local Y) so the capsule covers the tire tread.
-		Shape = FCollisionShape::MakeCapsule(FMath::Max(Cfg.SweepRadiusCm, 1.f), FMath::Max(Cfg.CapsuleHalfHeightCm, 0.f));
+		Shape =
+			FCollisionShape::MakeCapsule(FMath::Max(Cfg.SweepRadiusCm, 1.f), FMath::Max(Cfg.CapsuleHalfHeightCm, 0.f));
 		SweepRotation = SteeredQuat * FQuat(FVector::ZAxisVector, HALF_PI);
 	}
 	else
@@ -224,7 +226,8 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 		SuspensionLengthCm = Cfg.RestLengthCm; // full droop
 	}
 
-	Compression01 = FMath::Clamp((Cfg.RestLengthCm - SuspensionLengthCm) / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
+	Compression01 =
+		FMath::Clamp((Cfg.RestLengthCm - SuspensionLengthCm) / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
 
 	DrawDebugTelemetry(); // game thread only; internally checks the flag
 }
@@ -254,7 +257,8 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 		const float ToContactCm = FVector::DotProduct(CachedImpactPoint - HardpointWorld, DownWorld);
 		// Subtract the shape contact offset so flat ground reproduces the sweep length exactly;
 		// on curb edges this term shrinks smoothly (the tire climbs the obstacle).
-		const float ContactOffsetCm = Cfg.SweepRadiusCm * FMath::Max(0.f, -FVector::DotProduct(DownWorld, CachedImpactNormal));
+		const float ContactOffsetCm =
+			Cfg.SweepRadiusCm * FMath::Max(0.f, -FVector::DotProduct(DownWorld, CachedImpactNormal));
 		LengthCm = FMath::Clamp(ToContactCm - ContactOffsetCm, 0.f, Cfg.RestLengthCm);
 	}
 	SuspensionLengthCm = LengthCm;
@@ -270,7 +274,8 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	// Hooke spring + damper with bump/rebound limits (N).
 	// F = -k * compression - c * velocity (pushing the chassis away).
 	// ---------------------------------------------------------------
-	float SuspensionForceN = Cfg.SpringRateNPerCm * CompressionCm + Cfg.DamperRateNPerCmPerS * CompressionVelocityCmPerS;
+	float SuspensionForceN =
+		Cfg.SpringRateNPerCm * CompressionCm + Cfg.DamperRateNPerCmPerS * CompressionVelocityCmPerS;
 	const float OverTravelCm = CompressionCm - Cfg.TravelLengthCm;
 	if (OverTravelCm > 0.f)
 	{
@@ -296,7 +301,8 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	{
 		const FVector BodyVelocity = ChassisBody->GetUnrealWorldVelocity();
 		const FVector BodyOmega = ChassisBody->GetUnrealWorldAngularVelocityInRadians();
-		const FVector ContactVelocity = BodyVelocity + FVector::CrossProduct(BodyOmega, ContactPoint - ChassisBody->GetCOMPosition());
+		const FVector ContactVelocity =
+			BodyVelocity + FVector::CrossProduct(BodyOmega, ContactPoint - ChassisBody->GetCOMPosition());
 		const float SpeedAlongRollCmS = FVector::DotProduct(ContactVelocity, ForwardWorld);
 
 		const float WheelRadiusCm = FMath::Max(Cfg.WheelRadiusCm, 1.f);
@@ -306,7 +312,8 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 		const float BrakeDirection = FMath::Clamp(SpeedAlongRollCmS / BrakeSpeedDeadzoneCmPerS, -1.f, 1.f);
 		RequestedForceN -= BrakeDirection * BrakeTorqueNm * NewtonMetersPerCmToNewtons / WheelRadiusCm;
 		// Rolling resistance always opposes the motion, scaled by the surface multiplier.
-		RequestedForceN -= FMath::Sign(SpeedAlongRollCmS) * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
+		RequestedForceN -=
+			FMath::Sign(SpeedAlongRollCmS) * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
 
 		// Friction circle (longitudinal slice): clamp to the available grip.
 		const float TractionLimitN = FMath::Max(SurfaceFriction * NormalLoadN, 0.f);
@@ -358,7 +365,8 @@ void UVehicleWheelComponent::UpdateVisualTransform(float DeltaTime)
 	const float ArcOffsetCm = Cfg.SwingArmLengthCm * (1.f - FMath::Cos(ArmAngleRad));
 
 	// Tire spin (about the wheel axle) + steering yaw + camber roll with compression.
-	VisualSpinAngleDeg = FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity) * DeltaTime, 360.f);
+	VisualSpinAngleDeg =
+		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity) * DeltaTime, 360.f);
 	const float CamberDeg = Cfg.CamberAtFullTravelDeg * VisualCompression01;
 
 	const FQuat SteerQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
@@ -369,7 +377,8 @@ void UVehicleWheelComponent::UpdateVisualTransform(float DeltaTime)
 	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat);
 }
 
-void UVehicleWheelComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+void UVehicleWheelComponent::TickComponent(float DeltaTime, ELevelTick TickType,
+										   FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	// TickComponent only runs when ticking is enabled, so no explicit TickType guard is needed.
@@ -399,7 +408,8 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	DrawDebugLine(World, Hardpoint, Contact, Color, false, -1.f, 0, 1.5f);
 	DrawDebugSphere(World, Contact, 6.f, 8, Color, false, -1.f, 0, 1.5f);
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
-		FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1frad/s  Mu %.2f"),
-			FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity, SurfaceFriction),
-		nullptr, FColor::White, 0.f, true);
+					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1frad/s  Mu %.2f"),
+									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,
+									SurfaceFriction),
+					nullptr, FColor::White, 0.f, true);
 }

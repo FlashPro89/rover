@@ -11,28 +11,28 @@
 
 namespace
 {
-	/** Weighted average driven wheel speed (rad/s); grounded wheels dominate the weight. */
-	float ComputeAverageWheelOmega(const TArray<TObjectPtr<UVehicleAxleComponent>>& InAxles)
+/** Weighted average driven wheel speed (rad/s); grounded wheels dominate the weight. */
+float ComputeAverageWheelOmega(const TArray<TObjectPtr<UVehicleAxleComponent>>& InAxles)
+{
+	float WeightedSum = 0.f;
+	float WeightSum = 0.f;
+	for (const TObjectPtr<UVehicleAxleComponent>& AxlePtr : InAxles)
 	{
-		float WeightedSum = 0.f;
-		float WeightSum = 0.f;
-		for (const TObjectPtr<UVehicleAxleComponent>& AxlePtr : InAxles)
+		const UVehicleAxleComponent* Axle = AxlePtr;
+		if (!Axle)
 		{
-			const UVehicleAxleComponent* Axle = AxlePtr;
-			if (!Axle)
-			{
-				continue;
-			}
-			const float Weight = (Axle->GetGroundedWheelCount() > 0) ? 1.f : 0.25f;
-			WeightedSum += Axle->GetAverageAngularVelocity() * Weight;
-			WeightSum += Weight;
+			continue;
 		}
-		return (WeightSum > KINDA_SMALL_NUMBER) ? (WeightedSum / WeightSum) : 0.f;
+		const float Weight = (Axle->GetGroundedWheelCount() > 0) ? 1.f : 0.25f;
+		WeightedSum += Axle->GetAverageAngularVelocity() * Weight;
+		WeightSum += Weight;
 	}
-
-	// rad/s -> RPM: omega * 60 / (2 * PI).
-	constexpr float RadiansPerSecondToRPM = 60.f / (2.f * PI);
+	return (WeightSum > KINDA_SMALL_NUMBER) ? (WeightedSum / WeightSum) : 0.f;
 }
+
+// rad/s -> RPM: omega * 60 / (2 * PI).
+constexpr float RadiansPerSecondToRPM = 60.f / (2.f * PI);
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -61,7 +61,8 @@ const UVehicleEngineData& UVehiclePowertrainComponent::GetEngineConfig() const
 		// The fallback is cached in a UPROPERTY(Transient) field with Outer = this,
 		// which keeps it alive across garbage collection passes.
 		UVehiclePowertrainComponent* MutableThis = const_cast<UVehiclePowertrainComponent*>(this);
-		MutableThis->CachedEngineDefaults = NewObject<UVehicleEngineData>(MutableThis, TEXT("CachedEngineDefaults"), RF_Transient);
+		MutableThis->CachedEngineDefaults =
+			NewObject<UVehicleEngineData>(MutableThis, TEXT("CachedEngineDefaults"), RF_Transient);
 	}
 	return *CachedEngineDefaults;
 }
@@ -75,7 +76,8 @@ const UVehicleTransmissionData& UVehiclePowertrainComponent::GetTransmissionConf
 	if (!CachedTransmissionDefaults)
 	{
 		UVehiclePowertrainComponent* MutableThis = const_cast<UVehiclePowertrainComponent*>(this);
-		MutableThis->CachedTransmissionDefaults = NewObject<UVehicleTransmissionData>(MutableThis, TEXT("CachedTransmissionDefaults"), RF_Transient);
+		MutableThis->CachedTransmissionDefaults =
+			NewObject<UVehicleTransmissionData>(MutableThis, TEXT("CachedTransmissionDefaults"), RF_Transient);
 	}
 	return *CachedTransmissionDefaults;
 }
@@ -145,7 +147,8 @@ void UVehiclePowertrainComponent::UpdatePowertrain(float DeltaTime)
 
 	// Smooth the throttle input (negative values request reverse).
 	const float TargetThrottle = FMath::Clamp(RawThrottle, -1.f, 1.f);
-	CurrentThrottle = FMath::FInterpTo(CurrentThrottle, TargetThrottle, DeltaTime, GetEngineConfig().ThrottleResponseSpeed);
+	CurrentThrottle =
+		FMath::FInterpTo(CurrentThrottle, TargetThrottle, DeltaTime, GetEngineConfig().ThrottleResponseSpeed);
 
 	UpdateGearing(DeltaTime);
 	UpdateEngineRPM(DeltaTime);
@@ -189,15 +192,18 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 	else
 	{
 		// Fallback arc: 150 N*m at idle, ~300 N*m mid-range, tapering toward the redline.
-		const float X = FMath::Clamp((CurrentRPM - Engine.IdleRPM) / FMath::Max(Engine.MaxRPM - Engine.IdleRPM, 1.f), 0.f, 1.f);
+		const float X =
+			FMath::Clamp((CurrentRPM - Engine.IdleRPM) / FMath::Max(Engine.MaxRPM - Engine.IdleRPM, 1.f), 0.f, 1.f);
 		TorqueNm = 150.f + 150.f * FMath::Sin(X * PI);
 	}
 
 	// Closed throttle scales the torque down and adds engine braking at speed.
 	const float Throttle01 = FMath::Max(0.f, CurrentThrottle);
-	const float EngineBrakeNm = (1.f - Throttle01) * Engine.EngineBrakingTorqueNm * (CurrentRPM / FMath::Max(Engine.MaxRPM, 1.f));
+	const float EngineBrakeNm =
+		(1.f - Throttle01) * Engine.EngineBrakingTorqueNm * (CurrentRPM / FMath::Max(Engine.MaxRPM, 1.f));
 
-	CurrentEngineTorqueNm = FMath::Clamp(TorqueNm * Throttle01 - EngineBrakeNm, -Engine.EngineBrakingTorqueNm, FMath::Max(TorqueNm, 0.f));
+	CurrentEngineTorqueNm =
+		FMath::Clamp(TorqueNm * Throttle01 - EngineBrakeNm, -Engine.EngineBrakingTorqueNm, FMath::Max(TorqueNm, 0.f));
 }
 
 void UVehiclePowertrainComponent::UpdateGearing(float /*DeltaTime*/)
@@ -261,7 +267,8 @@ void UVehiclePowertrainComponent::DistributeDriveTorque(float /*DeltaTime*/)
 		GearRatio = Trans.GearRatios.IsValidIndex(GearIndex) ? Trans.GearRatios[GearIndex] : 1.f;
 	}
 	const float RangeMultiplier = bLowRange ? Trans.LowRangeMultiplier : 1.f;
-	const float TotalWheelTorqueNm = CurrentEngineTorqueNm * GearRatio * Trans.FinalDriveRatio * RangeMultiplier * Trans.DrivetrainEfficiency;
+	const float TotalWheelTorqueNm =
+		CurrentEngineTorqueNm * GearRatio * Trans.FinalDriveRatio * RangeMultiplier * Trans.DrivetrainEfficiency;
 
 	if (bCenterDiffLocked)
 	{
@@ -317,9 +324,8 @@ void UVehiclePowertrainComponent::DrawDebugTelemetry() const
 
 	const FString GearText = (CurrentGear == 0) ? TEXT("R") : FString::FromInt(CurrentGear);
 	DrawDebugString(World, OwnerPawn->GetActorLocation() + FVector(0.f, 0.f, 120.f),
-		FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s"),
-			CurrentRPM, *GearText,
-			bLowRange ? TEXT("LOW") : TEXT("HIGH"),
-			bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open")),
-		nullptr, FColor::Yellow, 0.f, true);
+					FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s"), CurrentRPM, *GearText,
+									bLowRange ? TEXT("LOW") : TEXT("HIGH"),
+									bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open")),
+					nullptr, FColor::Yellow, 0.f, true);
 }

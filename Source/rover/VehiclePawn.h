@@ -46,7 +46,8 @@ public:
 	TObjectPtr<UStaticMeshComponent> Chassis = nullptr;
 
 	/** Chassis mass override, kg. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis", meta = (ClampMin = "100", UIMin = "500", UIMax = "10000"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis",
+			  meta = (ClampMin = "100", UIMin = "500", UIMax = "10000"))
 	float ChassisMassKg = 3000.f;
 
 	/** Center of mass offset relative to the chassis origin, cm. Lowering it stabilizes tall rovers. */
@@ -77,11 +78,13 @@ public:
 	// ------------------------------------------------------------------
 
 	/** Rate at which the steering chases the input, deg/s. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering", meta = (ClampMin = "10", UIMin = "60", UIMax = "400"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering",
+			  meta = (ClampMin = "10", UIMin = "60", UIMax = "400"))
 	float SteerSpeedDegPerS = 120.f;
 
 	/** Rate at which the steering returns to center, deg/s. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering", meta = (ClampMin = "10", UIMin = "60", UIMax = "600"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering",
+			  meta = (ClampMin = "10", UIMin = "60", UIMax = "600"))
 	float SteerReturnSpeedDegPerS = 180.f;
 
 	// ------------------------------------------------------------------
@@ -89,11 +92,13 @@ public:
 	// ------------------------------------------------------------------
 
 	/** Service brake torque per wheel, N*m. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes", meta = (ClampMin = "0", UIMin = "500", UIMax = "10000"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes",
+			  meta = (ClampMin = "0", UIMin = "500", UIMax = "10000"))
 	float ServiceBrakeTorqueNm = 3000.f;
 
 	/** Handbrake torque per wheel, N*m (applied to axles flagged bHandbrakeAxle). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes", meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes",
+			  meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
 	float HandbrakeTorqueNm = 5000.f;
 
 	// ------------------------------------------------------------------
@@ -114,7 +119,8 @@ public:
 	TObjectPtr<UCameraComponent> WheelCamera = nullptr;
 
 	/** Index into Axles[] followed by the wheel close-up camera. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera", meta = (ClampMin = "0", UIMin = "0", UIMax = "3"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "3"))
 	int32 WheelCameraAxleIndex = 0;
 
 	// ------------------------------------------------------------------
@@ -192,7 +198,10 @@ public:
 	float GetSpeedKmh() const;
 
 	UFUNCTION(BlueprintPure, Category = "Vehicle")
-	UVehiclePowertrainComponent* GetPowertrain() const { return Powertrain; }
+	UVehiclePowertrainComponent* GetPowertrain() const
+	{
+		return Powertrain;
+	}
 
 	UFUNCTION(BlueprintCallable, Category = "Vehicle")
 	void SetTelemetryEnabled(bool bEnabled);

@@ -21,9 +21,9 @@
 
 namespace
 {
-	// Steering request mapped from the raw input axis; steerable axles clamp to their own limits.
-	constexpr float MaxSteerRequestDeg = 45.f;
-}
+// Steering request mapped from the raw input axis; steerable axles clamp to their own limits.
+constexpr float MaxSteerRequestDeg = 45.f;
+} // namespace
 
 AVehiclePawn::AVehiclePawn()
 {
@@ -207,12 +207,13 @@ void AVehiclePawn::ResolveAxles()
 
 	// Sort front-to-back by the axle position along the chassis local X (largest X first).
 	// TArray dereference wrapper: pointer-array sort predicates receive const T& elements.
-	DiscoveredAxles.Sort([&RootTM](const UVehicleAxleComponent& A, const UVehicleAxleComponent& B)
-	{
-		const float Ax = RootTM.InverseTransformPosition(A.GetComponentLocation()).X;
-		const float Bx = RootTM.InverseTransformPosition(B.GetComponentLocation()).X;
-		return Ax > Bx;
-	});
+	DiscoveredAxles.Sort(
+		[&RootTM](const UVehicleAxleComponent& A, const UVehicleAxleComponent& B)
+		{
+			const float Ax = RootTM.InverseTransformPosition(A.GetComponentLocation()).X;
+			const float Bx = RootTM.InverseTransformPosition(B.GetComponentLocation()).X;
+			return Ax > Bx;
+		});
 
 	for (UVehicleAxleComponent* Axle : DiscoveredAxles)
 	{
@@ -333,7 +334,8 @@ void AVehiclePawn::SetupCameraRig()
 	}
 
 	// Attach the close-up boom to the focus wheel (left wheel of the configured axle).
-	UVehicleAxleComponent* FocusAxle = Axles.IsValidIndex(WheelCameraAxleIndex) ? Axles[WheelCameraAxleIndex].Get() : nullptr;
+	UVehicleAxleComponent* FocusAxle =
+		Axles.IsValidIndex(WheelCameraAxleIndex) ? Axles[WheelCameraAxleIndex].Get() : nullptr;
 	UVehicleWheelComponent* FocusWheel = FocusAxle ? FocusAxle->LeftWheel.Get() : nullptr;
 	if (WheelCameraBoom && FocusWheel)
 	{
@@ -378,7 +380,8 @@ void AVehiclePawn::ApplyDefaultMappingContext()
 	}
 	if (const ULocalPlayer* LocalPlayer = PC->GetLocalPlayer())
 	{
-		if (UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
+		if (UEnhancedInputLocalPlayerSubsystem* Subsystem =
+				LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
 		{
 			Subsystem->AddMappingContext(DefaultMappingContext, 0);
 		}
@@ -388,8 +391,8 @@ void AVehiclePawn::ApplyDefaultMappingContext()
 void AVehiclePawn::CreateRuntimeInputFallback()
 {
 	// All assets assigned in the Blueprint child? Nothing to build.
-	if (DefaultMappingContext && ThrottleAction && BrakeAction && SteeringAction && HandbrakeAction &&
-		LowRangeToggle && DiffLockToggle && DebugDrawToggle && CameraToggle)
+	if (DefaultMappingContext && ThrottleAction && BrakeAction && SteeringAction && HandbrakeAction && LowRangeToggle &&
+		DiffLockToggle && DebugDrawToggle && CameraToggle)
 	{
 		return;
 	}
@@ -605,15 +608,14 @@ void AVehiclePawn::DrawPawnTelemetry() const
 		}
 	}
 
-	FString Summary = FString::Printf(TEXT("Speed %.1f km/h  Wheels %d/%d grounded"),
-		GetSpeedKmh(), GroundedWheels, Axles.Num() * 2);
+	FString Summary =
+		FString::Printf(TEXT("Speed %.1f km/h  Wheels %d/%d grounded"), GetSpeedKmh(), GroundedWheels, Axles.Num() * 2);
 	if (Powertrain)
 	{
 		const FString GearText = (Powertrain->CurrentGear == 0) ? TEXT("R") : FString::FromInt(Powertrain->CurrentGear);
-		Summary += FString::Printf(TEXT("\nRPM %.0f  Gear %s  Range %s  CenterDiff %s"),
-			Powertrain->GetRPM(), *GearText,
-			Powertrain->bLowRange ? TEXT("LOW") : TEXT("HIGH"),
-			Powertrain->bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open"));
+		Summary += FString::Printf(TEXT("\nRPM %.0f  Gear %s  Range %s  CenterDiff %s"), Powertrain->GetRPM(),
+								   *GearText, Powertrain->bLowRange ? TEXT("LOW") : TEXT("HIGH"),
+								   Powertrain->bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open"));
 	}
 
 	DrawDebugString(World, GetActorLocation() + FVector(0.f, 0.f, 150.f), Summary, nullptr, FColor::Orange, 0.f, true);
