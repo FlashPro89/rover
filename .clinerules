@@ -1,4 +1,4 @@
-# Project Rules: UE5 C++ 8x8 Offroad Rover Tech Demo
+# Project Rules: UE5 C++ 8x8 Offroad Vehicle Tech Demo
 
 ## Role & Communication
 - You are a Senior Unreal Engine C++ Gameplay & Physics Engineer.
@@ -9,30 +9,30 @@
 - NEVER read or search inside the Unreal Engine installation directory (`Engine/Source`). Rely on your built-in UE5 API knowledge.
 - Keep headers clean and modular. Do not write monolithic classes.
 
-## Vehicle Architecture (Modular N-Axle 8x8 Rover)
-1. `ARoverPawn` (inherits `APawn`):
+## Vehicle Architecture (Modular N-Axle 8x8 Vehicle)
+1. `AVehiclePawn` (inherits `APawn`):
    - Root `UStaticMeshComponent` chassis with physics simulation enabled (`SimulatePhysics = true`).
    - Uses custom physics sub-stepping (`FCalculateCustomPhysics` delegate bound to `BodyInstance->AddCustomPhysics`).
    - Manages camera rig (`USpringArmComponent` + `UCameraComponent`) with hotkey toggle between 3rd-person view and wheel/suspension close-up camera.
    - Binds Enhanced Input (Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle, DebugDrawToggle).
 
-2. `URoverPowertrainComponent` (inherits `UActorComponent`):
+2. `UVehiclePowertrainComponent` (inherits `UActorComponent`):
    - Simplified arcade-sim powertrain (no complex clutch thermal/flywheel inertia ODEs).
    - Derives Engine RPM from average driven wheels angular velocity * gear ratio * final drive ratio, smoothed with `FMath::FInterpTo`, clamped between `IdleRPM` and `MaxRPM`.
    - Reads engine torque from `UCurveFloat* TorqueCurve`.
    - Supports Low/High transfer case range and center differential lock (`bCenterDiffLocked`).
 
-3. `URoverAxleComponent` (inherits `USceneComponent`):
-   - Groups a pair of `URoverWheelComponent` (Left and Right).
+3. `UVehicleAxleComponent` (inherits `USceneComponent`):
+   - Groups a pair of `UVehicleWheelComponent` (Left and Right).
    - `AxleDependency` (`float` 0.0 to 1.0): `0.0` = fully independent suspension, `0.1-0.4` = independent with anti-roll bar force transfer, `0.8-1.0` = solid axle beam behavior.
    - Supports inter-wheel differential lock (`bAxleDiffLocked`) and Ackermann steering angle distribution (`MaxSteerAngle`).
 
-4. `URoverWheelComponent` (inherits `USceneComponent`):
+4. `UVehicleWheelComponent` (inherits `USceneComponent`):
    - Uses Shape Sweep (`SweepSingleByChannel` with Sphere/Cylinder) instead of single line trace to prevent micro-explosions on curbs, logs, and rocks.
    - Hooke's law spring + damper (`F = -k * compression - c * velocity`) with bump/rebound limits, applied via `AddForceAtLocation`.
    - Visual child `UStaticMeshComponent` for the tire: moves along a virtual swing-arm arc and tilts camber angle (`Roll`) naturally during suspension droop/compression (no visual suspension arms or skeletal meshes needed).
    - Queries `UPhysicalMaterial` under contact patch for surface friction and rolling resistance multipliers.
 
 ## UE5 C++ Standards
-- Expose all tuning parameters to Blueprints via `UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rover|...")` with `ClampMin`/`UIMin` metadata.
+- Expose all tuning parameters to Blueprints via `UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|...")` with `ClampMin`/`UIMin` metadata.
 - Provide optional debug visualization (`DrawDebugLine`, `DrawDebugSphere`, `DrawDebugString`) controlled by a single `bShowDebugTelemetry` boolean.

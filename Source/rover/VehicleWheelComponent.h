@@ -1,0 +1,197 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/SceneComponent.h"
+#include "Engine/EngineTypes.h"
+#include "VehicleTypes.h"
+#include "VehicleWheelComponent.generated.h"
+
+class UStaticMeshComponent;
+class UStaticMesh;
+class UPhysicalMaterial;
+class UVehicleWheelData;
+struct FBodyInstance;
+
+/**
+ * Single wheel of the modular N-axle rover.
+ *
+ * Responsibilities:
+ *  - Shape sweep (Sphere / Capsule) instead of a single line trace to prevent
+ *    micro-explosions on curbs, logs and rocks.
+ *  - Hooke spring + damper with bump/rebound limits, applied via AddForceAtLocation
+ *    inside the chassis physics substep (no physics work on the component tick).
+ *  - Visual tire mesh moved along a virtual swing-arm arc with natural camber tilt.
+ *  - Physical material query under the contact patch for friction and rolling resistance.
+ *
+ * Threading contract:
+ *  - UpdateSuspensionSweep(): game thread, called once per frame by AVehiclePawn.
+ *  - SimulateSuspension(): physics thread, called by AVehiclePawn::CustomPhysics per substep;
+ *    the compression is recomputed against the CURRENT chassis body transform
+ *    (ChassisBody->GetUnrealWorldTransform()) relative to the cached world contact point.
+ *  - UpdateVisualTransform(): game thread (component tick, TG_PostPhysics).
+ */
+UCLASS(ClassGroup = (Vehicle), meta = (BlueprintSpawnableComponent))
+class ROVER_API UVehicleWheelComponent : public USceneComponent
+{
+	GENERATED_BODY()
+
+public:
+	UVehicleWheelComponent();
+
+	// ------------------------------------------------------------------
+	// Configuration
+	// ------------------------------------------------------------------
+
+	/** Wheel / tire / suspension tuning asset. Falls back to a shared safe default when null. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel")
+	TObjectPtr<UVehicleWheelData> WheelConfig = nullptr;
+
+	/** Trace channel used by the suspension sweep. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
+	TEnumAsByte<ECollisionChannel> SweepChannel = ECC_Visibility;
+
+	/** Sweep against complex (per-poly) collision instead of simple shapes. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
+	bool bSweepComplex = true;
+
+	/** Static mesh used as the visual tire; applied to TireMesh when set (falls back to the Blueprint assignment). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual")
+	TObjectPtr<UStaticMesh> TireMeshOverride = nullptr;
+
+	/** Visual tire mesh child (moved along the virtual swing-arm arc, non-physical). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel|Visual")
+	TObjectPtr<UStaticMeshComponent> TireMesh = nullptr;
+
+	// ------------------------------------------------------------------
+	// Runtime state (updated by the suspension pipeline, read-only)
+	// ------------------------------------------------------------------
+
+	/** True when the suspension supports the wheel on the ground. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	bool bIsGrounded = false;
+
+	/** Current distance between the hardpoint and the wheel center, cm. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float SuspensionLengthCm = 0.f;
+
+	/** Current compression normalized to 0..1 of the travel length. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float Compression01 = 0.f;
+
+	/** Vertical (suspension) load carried by this wheel, Newtons. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float NormalLoadN = 0.f;
+
+	/** Wheel spin angular velocity, rad/s (the powertrain derives its RPM from this). */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float WheelAngularVelocity = 0.f;
+
+	/** Steer angle currently applied, degrees. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float SteerAngleDeg = 0.f;
+
+	/** Friction multiplier from the physical material under the contact patch. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float SurfaceFriction = 1.f;
+
+	/** Rolling resistance multiplier from the physical material under the contact patch. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
+	float RollingResistance = 1.f;
+
+	// ------------------------------------------------------------------
+	// Commands (called by UVehicleAxleComponent / AVehiclePawn)
+	// ------------------------------------------------------------------
+
+	/** Steer angle command for this frame, degrees. */
+	void SetSteerAngle(float Degrees);
+
+	/** Drive torque command for this frame, N*m per wheel. */
+	void SetDriveTorque(float NewtonMeters);
+
+	/** Brake torque command for this frame, N*m per wheel. */
+	void SetBrakeTorque(float NewtonMeters);
+
+	float GetAngularVelocity() const { return WheelAngularVelocity; }
+	bool IsGrounded() const { return bIsGrounded; }
+	float GetNormalLoad() const { return NormalLoadN; }
+
+	/** Current spring compression in cm (may exceed the travel inside the bump-stop zone). */
+	float GetCompressionCm() const;
+
+	/** Cached world-space contact point (falls back to the wheel location when airborne). */
+	FVector GetContactPointWorld() const;
+
+	/** Directly set the wheel spin state (used by the axle diff-lock coupling). */
+	void SetAngularVelocity(float RadiansPerSecond);
+
+	/** Read-only state snapshot for HUD / debug purposes. */
+	FVehicleWheelTelemetry GetTelemetry() const;
+
+	void SetTelemetryEnabled(bool bEnabled);
+
+	// ------------------------------------------------------------------
+	// Pipeline
+	// ------------------------------------------------------------------
+
+	/** Game thread: run the shape sweep, refresh the cached contact point / normal / physical material. */
+	void UpdateSuspensionSweep();
+
+	/**
+	 * Physics substep: recompute the suspension length from the CURRENT chassis body transform
+	 * versus the cached world contact point, then apply spring / damper / bump-stop forces and
+	 * longitudinal tire forces, and integrate the wheel spin.
+	 * Must only be called from AVehiclePawn::CustomPhysics.
+	 */
+	void SimulateSuspension(float DeltaTime, FBodyInstance* ChassisBody);
+
+	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin. */
+	void UpdateVisualTransform(float DeltaTime);
+
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+
+private:
+	/** Effective config: WheelConfig when set, otherwise the GC-safe cached transient default. */
+	const UVehicleWheelData& GetEffectiveConfig() const;
+
+	/** Game thread: lazily create the transient fallback config (NewObject with Outer = this). */
+	void EnsureDefaultConfig();
+
+	/** GC-safe transient fallback config (Outer = this), held in a UPROPERTY so GC keeps it alive. */
+	UPROPERTY(Transient)
+	TObjectPtr<UVehicleWheelData> CachedWheelDefaults = nullptr;
+
+	// Contact data cached on the game thread by UpdateSuspensionSweep().
+	bool bSweepHitCached = false;
+	FVector CachedImpactPoint = FVector::ZeroVector;  // world space contact point
+	FVector CachedImpactNormal = FVector::UpVector;   // world space contact normal
+	TWeakObjectPtr<UPhysicalMaterial> CachedPhysMaterial;
+
+	// Chassis-relative geometry cached by UpdateSuspensionSweep() and re-applied to the
+	// CURRENT chassis body transform inside the physics substep (thread-safe pipeline).
+	FVector HardpointOffsetFromChassis = FVector::ZeroVector;
+	FVector SuspensionAxisChassisLocal = FVector(0.f, 0.f, -1.f);
+	FVector WheelForwardChassisLocal = FVector::ForwardVector;
+
+	// Damper state: suspension length of the previous substep, cm.
+	float LastSuspensionLengthCm = 0.f;
+
+	// Commanded torques for the current frame, N*m.
+	float DriveTorqueNm = 0.f;
+	float BrakeTorqueNm = 0.f;
+
+	// Compression velocity from the previous substep, cm/s (damper input).
+	float LastCompressionVelocityCmPerS = 0.f;
+
+	// Integrated visual spin angle, degrees.
+	float VisualSpinAngleDeg = 0.f;
+
+	bool bDrawTelemetry = false;
+
+	// Internal steps of the physics substep.
+	void ApplySuspensionForces(float DeltaTime, FBodyInstance* ChassisBody);
+	void ApplyLongitudinalForces(float DeltaTime, FBodyInstance* ChassisBody);
+	void CachePhysicalMaterial(UPhysicalMaterial* PhysMaterial);
+	void DrawDebugTelemetry() const;
+};

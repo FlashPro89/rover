@@ -1,0 +1,273 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Pawn.h"
+#include "InputActionValue.h"
+#include "PhysicsEngine/BodyInstance.h"
+#include "VehiclePawn.generated.h"
+
+class UStaticMeshComponent;
+class USpringArmComponent;
+class UCameraComponent;
+class UInputMappingContext;
+class UInputAction;
+class UEnhancedInputComponent;
+class UVehiclePowertrainComponent;
+class UVehicleAxleComponent;
+
+/**
+ * 8x8 offroad rover pawn.
+ *
+ *  - Root: UStaticMeshComponent chassis with SimulatePhysics = true.
+ *  - Custom physics sub-stepping: FCalculateCustomPhysics bound to BodyInstance->AddCustomPhysics;
+ *    the callback simulates every axle (spring/damper, coupling, tire forces) with the substep delta.
+ *  - Camera rig: 3rd person boom + wheel/suspension close-up camera, toggled by hotkey.
+ *  - Axles added in a Blueprint are auto-discovered in BeginPlay, sorted front-to-back
+ *    by local X, and the wheelbase is computed automatically (used for Ackermann).
+ *  - Enhanced Input: Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle,
+ *    DebugDrawToggle, CameraToggle.
+ */
+UCLASS()
+class ROVER_API AVehiclePawn : public APawn
+{
+	GENERATED_BODY()
+
+public:
+	AVehiclePawn();
+
+	// ------------------------------------------------------------------
+	// Chassis
+	// ------------------------------------------------------------------
+
+	/** Root chassis mesh, physics simulation enabled. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Chassis")
+	TObjectPtr<UStaticMeshComponent> Chassis = nullptr;
+
+	/** Chassis mass override, kg. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis", meta = (ClampMin = "100", UIMin = "500", UIMax = "10000"))
+	float ChassisMassKg = 3000.f;
+
+	/** Center of mass offset relative to the chassis origin, cm. Lowering it stabilizes tall rovers. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis", meta = (Units = "cm"))
+	FVector CenterOfMassOffset = FVector(0.f, 0.f, -15.f);
+
+	// ------------------------------------------------------------------
+	// Axles
+	// ------------------------------------------------------------------
+
+	/** All axles discovered in BeginPlay (added in the Blueprint), sorted front-to-back by local X. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Axles")
+	TArray<TObjectPtr<UVehicleAxleComponent>> Axles;
+
+	/** Wheelbase computed from the sorted axle positions, cm (between steerable axles; fallback: full span). */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Axles", meta = (Units = "cm"))
+	float WheelBaseCm = 280.f;
+
+	// ------------------------------------------------------------------
+	// Powertrain
+	// ------------------------------------------------------------------
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Powertrain")
+	TObjectPtr<UVehiclePowertrainComponent> Powertrain = nullptr;
+
+	// ------------------------------------------------------------------
+	// Steering response
+	// ------------------------------------------------------------------
+
+	/** Rate at which the steering chases the input, deg/s. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering", meta = (ClampMin = "10", UIMin = "60", UIMax = "400"))
+	float SteerSpeedDegPerS = 120.f;
+
+	/** Rate at which the steering returns to center, deg/s. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Steering", meta = (ClampMin = "10", UIMin = "60", UIMax = "600"))
+	float SteerReturnSpeedDegPerS = 180.f;
+
+	// ------------------------------------------------------------------
+	// Brakes
+	// ------------------------------------------------------------------
+
+	/** Service brake torque per wheel, N*m. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes", meta = (ClampMin = "0", UIMin = "500", UIMax = "10000"))
+	float ServiceBrakeTorqueNm = 3000.f;
+
+	/** Handbrake torque per wheel, N*m (applied to axles flagged bHandbrakeAxle). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes", meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
+	float HandbrakeTorqueNm = 5000.f;
+
+	// ------------------------------------------------------------------
+	// Camera rig
+	// ------------------------------------------------------------------
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Camera")
+	TObjectPtr<USpringArmComponent> CameraBoom = nullptr;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Camera")
+	TObjectPtr<UCameraComponent> ChaseCamera = nullptr;
+
+	/** Spring arm re-attached to the focus wheel in BeginPlay for the close-up view. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Camera")
+	TObjectPtr<USpringArmComponent> WheelCameraBoom = nullptr;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Camera")
+	TObjectPtr<UCameraComponent> WheelCamera = nullptr;
+
+	/** Index into Axles[] followed by the wheel close-up camera. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera", meta = (ClampMin = "0", UIMin = "0", UIMax = "3"))
+	int32 WheelCameraAxleIndex = 0;
+
+	// ------------------------------------------------------------------
+	// Enhanced Input (assign the assets in the Blueprint child; missing assets fall back to runtime defaults)
+	// ------------------------------------------------------------------
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputMappingContext> DefaultMappingContext = nullptr;
+
+	/** Axis1D: -1..1 (W/S; negative requests reverse). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> ThrottleAction = nullptr;
+
+	/** Axis1D: 0..1. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> BrakeAction = nullptr;
+
+	/** Axis1D: -1..1 (A/D). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> SteeringAction = nullptr;
+
+	/** Bool: hold to lock the handbrake axles. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> HandbrakeAction = nullptr;
+
+	/** Bool: pressed - toggle the LOW/HIGH transfer case range. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> LowRangeToggle = nullptr;
+
+	/** Bool: pressed - toggle the center differential lock. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> DiffLockToggle = nullptr;
+
+	/** Bool: pressed - toggle bShowDebugTelemetry on the whole rover. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> DebugDrawToggle = nullptr;
+
+	/** Bool: pressed - toggle between the 3rd person and the wheel close-up camera. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> CameraToggle = nullptr;
+
+	// ------------------------------------------------------------------
+	// Input state (read-only)
+	// ------------------------------------------------------------------
+
+	/** Raw throttle input, -1..1. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
+	float ThrottleInput = 0.f;
+
+	/** Raw brake input, 0..1. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
+	float BrakeInput = 0.f;
+
+	/** Steering input smoothed toward the raw value, -1..1. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
+	float SteeringInput = 0.f;
+
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
+	bool bHandbrakeActive = false;
+
+	// ------------------------------------------------------------------
+	// Debug
+	// ------------------------------------------------------------------
+
+	/** Single telemetry flag propagated to every rover component. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Debug")
+	bool bShowDebugTelemetry = false;
+
+	// ------------------------------------------------------------------
+	// Blueprint helpers
+	// ------------------------------------------------------------------
+
+	/** Ground speed of the chassis, km/h. */
+	UFUNCTION(BlueprintPure, Category = "Vehicle")
+	float GetSpeedKmh() const;
+
+	UFUNCTION(BlueprintPure, Category = "Vehicle")
+	UVehiclePowertrainComponent* GetPowertrain() const { return Powertrain; }
+
+	UFUNCTION(BlueprintCallable, Category = "Vehicle")
+	void SetTelemetryEnabled(bool bEnabled);
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
+	virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
+
+	// ------------------------------------------------------------------
+	// Custom physics sub-stepping
+	// ------------------------------------------------------------------
+
+	/** Bound to the chassis body via BodyInstance->AddCustomPhysics in BeginPlay. */
+	FCalculateCustomPhysics OnCalculateCustomPhysics;
+
+	/** Physics thread callback: simulates every axle with the substep delta time. */
+	void CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody);
+
+private:
+	// ------------------------------------------------------------------
+	// Game thread pipeline helpers
+	// ------------------------------------------------------------------
+
+	/** Discover Blueprint-added axles, sort them front-to-back by local X. */
+	void ResolveAxles();
+
+	/** Compute WheelBaseCm from the sorted axle positions (steerable span, fallback: full span). */
+	void ComputeWheelBase();
+
+	/** Smooth the steering input and push Ackermann angles to every steerable axle. */
+	void UpdateSteering(float DeltaTime);
+
+	/** Push throttle to the powertrain and brake/handbrake torques to the axles. */
+	void UpdateDrivingInputs(float DeltaTime);
+
+	/** Run the suspension sweep for every wheel (game thread contact caching). */
+	void UpdateSuspensionSweeps();
+
+	/** Attach the wheel close-up camera boom to the focus wheel. */
+	void SetupCameraRig();
+
+	/** Toggle between the chase camera and the wheel close-up camera. */
+	void ToggleCameraView();
+
+	/** Register the mapping context on the local player when possessed. */
+	void ApplyDefaultMappingContext();
+
+	void DrawPawnTelemetry() const;
+
+	void BindInputActions(UEnhancedInputComponent* EnhancedInputComponent);
+
+	/** Build a runtime keyboard mapping for any unassigned input assets (demo fallback). */
+	void CreateRuntimeInputFallback();
+
+	/** Raw steering input from Enhanced Input before smoothing. */
+	float RawSteeringInput = 0.f;
+
+	/** Smoothed steering angle sent to the steerable axles, degrees. */
+	float CurrentSteerAngleDeg = 0.f;
+
+	// ------------------------------------------------------------------
+	// Enhanced Input handlers
+	// ------------------------------------------------------------------
+
+	void OnThrottleTriggered(const FInputActionValue& Value);
+	void OnThrottleCompleted(const FInputActionValue& Value);
+	void OnBrakeTriggered(const FInputActionValue& Value);
+	void OnBrakeCompleted(const FInputActionValue& Value);
+	void OnSteeringTriggered(const FInputActionValue& Value);
+	void OnSteeringCompleted(const FInputActionValue& Value);
+	void OnHandbrakeStarted(const FInputActionValue& Value);
+	void OnHandbrakeCompleted(const FInputActionValue& Value);
+	void OnLowRangeToggleStarted(const FInputActionValue& Value);
+	void OnDiffLockToggleStarted(const FInputActionValue& Value);
+	void OnDebugDrawToggleStarted(const FInputActionValue& Value);
+	void OnCameraToggleStarted(const FInputActionValue& Value);
+};
