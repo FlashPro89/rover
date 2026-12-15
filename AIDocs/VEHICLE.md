@@ -31,7 +31,10 @@
    v
 AVehiclePawn::Tick (game thread) - строго в этом порядке:
    1) UpdateSteering      - FInterpConstantTo к RawSteeringInput (SteerSpeed / SteerReturnSpeed),
-                            раздача Axle->SetSteerAngle(angle, WheelBaseCm) -> Ackermann внутри оси
+                            раздача углов: нормализованная команда (-1..1) умножается на MaxSteerAngleDeg КАЖДОЙ
+                            рулевой оси -> все рулевые оси стартуют и доходят до полного выворота
+                            одновременно (синхронное мультиосевое руление); каждой оси передается
+                            её WheelBase = расстояние до якоря центра поворота, Ackermann L/R внутри оси
    2) UpdateDrivingInputs - Powertrain->SetThrottle(); BrakeInput * ServiceBrakeTorqueNm на все оси
                             + HandbrakeTorqueNm на оси с bHandbrakeAxle
    3) UpdateSuspensionSweeps - Axle->UpdateSuspensionSweeps() -> Wheel::UpdateSuspensionSweep():
@@ -46,23 +49,28 @@ AVehiclePawn::Tick (game thread) - строго в этом порядке:
                             -> Axle->SetDriveTorque() -> Wheel::SetDriveTorque()
    5) DrawPawnTelemetry (если bShowDebugTelemetry)
    v
+Субстепинг солвера: `rover.cpp` (StartupModule) принудительно включает `bSubstepping`
+   (`MaxSubstepDeltaTime <= 1/60 c`, `MaxSubsteps >= 6`) — при dt > ~1/45 c явный демпфер неустойчив
 Физический субстеп (physics thread, N субстепов на кадр)
-   BodyInstance->AddCustomPhysics -> AVehiclePawn::CustomPhysics(dt, ChassisBody)
-   dt-защита (Alt+Tab/пауза): SafeDt = clamp(dt, 1/240, 1/30); dt > 0.1 c или ~0 ->
+   BodyInstance->AddCustomPhysics -> AVehiclePawn::CustomPhysics(СЫРОЙ dt, ChassisBody)
+   dt-защита (Alt+Tab/пауза): dt > 0.1 c или ~0 ->
       Axle->ResetDamperState (скорость сжатия = 0 на кадр — демпфер без фантомного импульса)
-   -> Axle->SimulateAxle(SafeDt) — та же dt-защита продублирована + жесткий потолок
-      вертикальной силы колеса (3.5 g доли массы шасси, min с MaxSuspensionForceN):
+   -> Axle->SimulateAxle(СЫРОЙ dt) — защита продублирована; внутри колеса: SafeDt =
+      clamp(dt, 1/240, 1/30) только для математики скорости сжатия, а клампы устойчивости
+      считают от СЫРОГО dt; + жесткий потолок вертикальной силы колеса
+      (3.5 g доли массы шасси, min с MaxSuspensionForceN):
       1. Wheel::SimulateSuspension - длина подвески пересчитывается от ТЕКУЩЕГО трансформа
          шасси к кэш-точке контакта -> F = k*compression + c*velocity + bumpstop ->
          AddForceAtPosition (N x 100); продольные: drive - brake - rolling resistance ->
          clamp по кругу трения (mu * Load) -> AddForceAtPosition;
-         интеграция omega колеса (WheelInertia) + вязкое сцепление с rolling speed
+         интеграция omega колеса (WheelInertia) + вязкое сцепление с rolling speed (тормоз не переламывает знак omega за субстеп) сцепление с rolling speed
       2. Axle->ApplyCouplingForces - AxleDependency: ARB (0.1-0.4), solid beam (0.8-1.0, x2)
       3. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
    v
 TG_PostPhysics (game thread)
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
-   (SwingArmLengthCm), кватернион Steer(Yaw) x Spin(Y) x Camber(X) * compression
+   (SwingArmLengthCm), кватернион Steer(Yaw) x Spin(Y) x Camber(X) [x Mirror(Z, 180°)
+   на правой стороне] * compression
 ```
 
 ### Потоковый контракт (не нарушать)
@@ -81,7 +89,9 @@ TG_PostPhysics (game thread)
 
 Корень: `Chassis` (UStaticMeshComponent, `SimulatePhysics = true`, профиль `"Vehicle"`).
 В `BeginPlay`: масс-оверрайд + `COMNudge`, автопоиск осей (сортировка по локальному X,
-спереди назад), расчёт `WheelBaseCm` (между рулевыми осями, fallback — весь размах),
+спереди назад), расчёт рулевой геометрии: якорь центра поворота (самая задняя невертуемая
+ось; если рулятся все — на полспана позади задней рулевой) и пер-осная эффективная база =
+расстояние оси до якоря (`WheelBaseCm` = база передней рулевой оси до якоря),
 регистрация `AddCustomPhysics`, `Powertrain->Initialize(drivenAxles)`.
 Плюс: сглаживание руля, раздача тормозов, две камеры (Chase / Wheel close-up, клавиша C),
 `AutoPossessPlayer = Player0`, runtime-фолбэк инпута без ассетов.
@@ -121,20 +131,28 @@ RPM выводится из средней угловой скорости ве�
 перестановка на BeginPlay и в `PostEditChangeProperty`).
 В `BeginPlay` (**до** `Super::BeginPlay()`) ось раздаёт обоим колёсам единую симметричную
 конфигурацию: `WheelData` + `TireMeshOverride` → `Wheel::SetAxleConfiguration()`.
+Единый меш шины смоделирован лицевой стороной наружу в одну сторону, поэтому правому колесу
+ось дополнительно выставляет зеркальный разворот (`Wheel::SetTireMeshMirrored`, 180° вокруг
+собственной вертикальной оси меша, переключатель `bMirrorRightTireMesh`; только визуал —
+физика, спин и камбер не затронуты).
 Править колесо напрямую нельзя: его `WheelConfig`/`TireMeshOverride` — read-only
 (`VisibleAnywhere`, `Transient`), источник истины — ось. Свойства колёс **не мутируются**
 в `PostEditChangeProperty`/`OnRegister` (иначе `ensure` из панели Details).
-Функции: Ackermann-раздача углов (`AckermannFactor`, геометрия от TrackWidth + WheelBase),
-связь подвески `AxleDependency` (0 — независимая, 0.1–0.4 — антироллбар,
+Функции: Ackermann-раздача углов (`AckermannFactor`, геометрия от TrackWidth + WheelBase,
+где WheelBase оси = её расстояние до якоря центра поворота, задаваемое пешкой; при 2+
+рулевых осях пешка раздаёт НОРМАЛИЗОВАННУЮ команду -1..1 и каждая ось умножает её на
+свой `MaxSteerAngleDeg` — все оси достигают полного выворота одновременно), связь
+подвески `AxleDependency` (0 — независимая, 0.1–0.4 — антироллбар,
 0.8–1.0 — жёсткий балочный мост), `AntiRollBarStiffnessNPerCm`,
 блокировка межколёсного `bAxleDiffLocked` (смешивание ω к среднему, rate 25),
 пересылка drive/brake/steer колёсам.
 
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|
-| Позиция компонента по X | — | Задаёт колёсную базу (WheelBase считается между рулевыми осями) |
+| Позиция компонента по X | — | Задаёт позицию оси; рулевая геометрия (якорь центра поворота + пер-осная база до якоря) считается сама |
 | `WheelData` (`UVehicleWheelData`) | null → shared defaults | Единый ассет тюнинга для **обоих** колёс оси (push в BeginPlay); null = оба колеса на общих transient-дефолтах |
 | `TireMeshOverride` | null | Единый визуальный меш шины для обоих колёс (**без него колёса невидимы**) |
+| `bMirrorRightTireMesh` | true | Разворот меша **правого** колеса на 180° по вертикали (лицевая сторона наружу на обеих сторонах); выключить для бок-симметричного меша |
 | `TrackWidthCm` | 160 | Колея, колёса переставляются автоматически |
 | `MaxSteerAngleDeg` | **0** | 0 = ось не рулевая! Для передних осей задать 30–45 |
 | `AckermannFactor` | 0.6 | 0 = параллельно, 1 = чистый Ackermann |
@@ -152,15 +170,39 @@ RPM выводится из средней угловой скорости ве�
 `SurfaceFriction × NormalLoad` (friction из `UPhysicalMaterial` под пятном контакта),
 интеграция ω (WheelInertia) + вязкое сцепление с rolling speed (rate 12;
 избыток остаётся как пробуксовка/блокировка).
-Визуал: `TireMesh` (NoCollision) на дуге качания `SwingArmLengthCm` + camber при сжатии.
+Визуал: `TireMesh` (NoCollision) на дуге качания `SwingArmLengthCm` + camber при сжатии;
+правая сторона получает разворот меша на 180° вокруг вертикали (`bMirrorRightTireMesh` на оси;
+зеркальный кватернион — **внутренний** множитель после Steer x Spin x Camber, так что
+направление вращения и крен остаются идентичными левой стороне).
 
-Защита от «взрыва» физики (Alt+Tab/пауза): dt субстепа зажимается в окно **1/240..1/30 c**
-(`SafeDt`); кадр с `dt > 0.1 c` или ~0 обнуляет скорость сжатия (`ResetDamperDelta` —
-previous := current compression + one-shot freeze демпфера на один субстеп). Плюс жесткий
-потолок вертикальной силы **одного колеса** (пружина + демпфер + бамп-стоп): 3.5 g доли
-массы шасси = `3.5 * ChassisMassKg * 980 / TotalWheels` (нативные кг·см/с²; кэш
-`Axle::HardVerticalForceCapN`, считается в `ComputeHardForceCap` на BeginPlay) — применяется
-в `SimulateAxle` как `min` с настраиваемым `MaxSuspensionForceN`.
+Защита от «взрыва» физики (Alt+Tab / пауза / низкий FPS, четыре уровня):
+
+1. **Физика и субстепинг настраиваются кодом** (`rover.cpp`, `FROVERGameModule::StartupModule`,
+   до создания любых PIE-миров): CDO `UPhysicsSettings` → `bSubstepping = true`,
+   `MaxSubstepDeltaTime <= 1/60 c`, `MaxSubsteps >= 16`, `MaxPhysicsDeltaTime <= 1/30 c`
+   (кэп кадрового физ.шага: без него фоновый кадр длиной 0.3–1 c продвигает солвер на весь
+   кадр — субстепы упираются в `MaxSubsteps` и растут за окно устойчивости, а свипы контактов
+   устаревают на ту же величину; устаревшие якоря + антироллбар = петля раскачки с переворотом).
+2. **dt-клампы устойчивости в `Wheel::SimulateSuspension`**: сырой dt субстепа идёт вниз
+   от `CustomPhysics`; `SafeDt = clamp(dt, 1/240, 1/30)` — только для деления скорости сжатия,
+   клампы считают от СЫРОГО dt: `c_eff <= 0.9·2·m/(100·dt)`, бюджет `k_пружина+bump <=
+   max(m·(1.8/dt)²/100, k_floor)` (m = доля массы шасси на колесо,
+   `Axle::SetSprungMassPerWheelKg`). **`k_floor = 2·m·g/Travel`** — пружина не смягчается ниже
+   статически необходимой, иначе шасси проседает на землю и коллизия начинает бороться
+   с подвеской (раскачка/переворот на троттлящихся кадрах). При dt ≤ 1/60 c клампы — no-op.
+   Тормозной момент не переламывает знак omega за субстеп.
+3. **Guard фоновых кадров** (`VehiclePawn::Tick`): `DeltaSeconds > 0.1` → `bBackgroundFrame` →
+   `CustomPhysics` обнуляет скорость сжатия на весь кадр (`ResetDamperState`), чтобы устаревшие
+   якоря контактов не вкинули фантомные скорости. Кадр с субстеп-dt `> 0.1 c` или ~0 — то же.
+4. **Жесткий потолок вертикальной силы одного колеса** (пружина + демпфер + бамп-стоп):
+   3.5 g доли массы шасси = `3.5 * ChassisMassKg * 980 / TotalWheels` (нативные кг·см/с²;
+   кэш `Axle::HardVerticalForceCapN`, `ComputeHardForceCap` на BeginPlay) — в `SimulateAxle`
+   `min` с настраиваемым `MaxSuspensionForceN`; тем же потолком ограничена и сила
+   AxleDependency-связи (антироллбар / балка).
+
+Телеметрия частоты физики: раз в секунду `LogTemp: Warning: [ROVER] phys: frameDt=... substeps=...
+dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина о том, какие dt солвер
+реально скармливает подвеске на фоновых кадрах.
 
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|

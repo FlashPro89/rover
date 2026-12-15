@@ -36,13 +36,19 @@ constexpr float GamepadLookDegPerS = 120.f;
 // COM markers and telemetry stay visible through the chassis and terrain.
 constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 
-// Alt+Tab / pause guard window for the custom physics substep: the spring-damper integration
-// stays numerically stable only within ~4 ms .. ~33 ms deltas. Every substep delta is clamped
-// into this window BEFORE any compression-velocity / damper / force math; frames beyond 0.1 s
-// (pause, window focus loss, debugger break) or ~zero additionally zero the wheel damper
-// velocity for that frame (previous compression := current compression).
-constexpr float MinSafeSubstepDeltaTime = 1.0f / 240.0f;
-constexpr float MaxSafeSubstepDeltaTime = 1.0f / 30.0f;
+// Alt+Tab / pause guard for the custom physics substep: frames beyond 0.1 s (pause, window
+// focus loss, debugger break) or ~zero zero the wheel damper velocity for that frame
+// (previous compression := current compression). The RAW substep delta is forwarded to the
+// axles: they clamp it internally for the velocity math, and the wheels derive their dt-aware
+// spring / damper stability clamps from the REAL solver step. Solver substepping itself is
+// forced ON in FROVERGameModule::StartupModule (substeps <= 1/60 s), which keeps the raw
+// delta inside the numerically stable window of the suspension.
+// Diagnostics: paths/logs of the physics frame rate (1 Hz flush), plus the background-frame
+// guard threshold: a game-thread delta above this means the whole physics frame runs against
+// one set of contact anchors (stale by the full delta).
+constexpr float BackgroundFrameDeltaTime = 0.1f;
+// Pathological substep guard: deltas beyond this (or ~zero) zero the wheel damper velocity for
+// that frame (previous compression := current compression).
 constexpr float PathologicalSubstepDeltaTime = 0.1f;
 } // namespace
 
@@ -116,7 +122,8 @@ void AVehiclePawn::BeginPlay()
 	SetupCameraRig();
 
 	// Suspension safety cap: per-wheel ceiling = that wheel's chassis weight share * MaxSuspensionGForce.
-	// A light rover (300 kg) on stiff bump stops would otherwise be launched into orbit.
+	// A light rover (300 kg) on stiff bump stops would otherwise be launched into orbit. The same
+	// mass share also feeds the dt-aware spring / damper stability clamps inside the wheels.
 	const int32 WheelCount = FMath::Max(Axles.Num() * 2, 1);
 	const float PerWheelMassKg = ChassisMassKg / static_cast<float>(WheelCount);
 	const float MaxPerWheelForceN = PerWheelMassKg * 9.81f * MaxSuspensionGForce;
@@ -125,6 +132,7 @@ void AVehiclePawn::BeginPlay()
 		if (Axle)
 		{
 			Axle->SetMaxSuspensionForceN(MaxPerWheelForceN);
+			Axle->SetSprungMassPerWheelKg(PerWheelMassKg);
 		}
 	}
 
@@ -151,14 +159,15 @@ void AVehiclePawn::BeginPlay()
 	}
 
 	// Diagnostics (ROVER): one-shot health snapshot of the suspension physics pipeline.
-	// If "[ROVER] CustomPhysics running" never appears in the log, the delegate is not firing
-	// (usually because solver substepping is disabled in Project Settings -> Physics).
+	// Solver substepping is forced ON in FROVERGameModule::StartupModule (substeps <= 1/60 s);
+	// if "[ROVER] CustomPhysics running" never appears in the log, the delegate is not firing.
 	const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
 	UE_LOG(LogTemp, Warning,
-		   TEXT("[ROVER] BeginPlay: axles=%d massOverride=%.1fkg body=%s substepping=%d maxSubsteps=%d"),
+		   TEXT("[ROVER] BeginPlay: axles=%d massOverride=%.1fkg body=%s substepping=%d maxSubsteps=%d maxSubDt=%.4f maxPhysDt=%.4f"),
 		   Axles.Num(), ChassisMassKg,
 		   (Chassis && Chassis->GetBodyInstance() != nullptr) ? TEXT("ok") : TEXT("NULL"),
-		   PhysSettings->bSubstepping ? 1 : 0, PhysSettings->MaxSubsteps);
+		   PhysSettings->bSubstepping ? 1 : 0, PhysSettings->MaxSubsteps,
+		   PhysSettings->MaxSubstepDeltaTime, PhysSettings->MaxPhysicsDeltaTime);
 }
 
 void AVehiclePawn::Tick(float DeltaSeconds)
@@ -183,6 +192,15 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 		}
 	}
 
+	// Background / throttled-frame guard: a huge game-thread delta means the whole physics frame
+	// will run against one set of contact anchors (stale by the full delta). Zero the wheel damper
+	// velocity for that frame so the stale anchors cannot inject phantom compression rates
+	// (CustomPhysics consumes the flag on its first substep).
+	if (DeltaSeconds > BackgroundFrameDeltaTime)
+	{
+		bBackgroundFrame = true;
+	}
+
 	// Game thread pipeline: steering -> driving inputs -> contact sweeps -> powertrain -> camera.
 	UpdateSteering(DeltaSeconds);
 	UpdateDrivingInputs(DeltaSeconds);
@@ -192,6 +210,46 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 		Powertrain->UpdatePowertrain(DeltaSeconds);
 	}
 	UpdateCameraOrbit(DeltaSeconds);
+
+	// Physics-rate diagnostics flush (1 Hz): the ground truth about what deltas the solver
+	// actually feeds the suspension on throttled / background frames.
+	DiagnosticFlushTimer += DeltaSeconds;
+	if (DiagnosticFlushTimer >= 1.0f)
+	{
+		DiagnosticFlushTimer = 0.0f;
+		if (DiagnosticSubstepCount > 0)
+		{
+			int32 GroundedWheels = 0;
+			float MaxLoadN = 0.0f;
+			for (const UVehicleAxleComponent* Axle : Axles)
+			{
+				if (!Axle)
+				{
+					continue;
+				}
+				GroundedWheels += Axle->GetGroundedWheelCount();
+				if (Axle->LeftWheel)
+				{
+					MaxLoadN = FMath::Max(MaxLoadN, Axle->LeftWheel->NormalLoadN);
+				}
+				if (Axle->RightWheel)
+				{
+					MaxLoadN = FMath::Max(MaxLoadN, Axle->RightWheel->NormalLoadN);
+				}
+			}
+			const float OmegaRadPerS = (Chassis && Chassis->GetBodyInstance())
+				? Chassis->GetBodyInstance()->GetUnrealWorldAngularVelocityInRadians().Size()
+				: 0.0f;
+			const float ChassisZ = Chassis ? Chassis->GetComponentLocation().Z : 0.0f;
+			UE_LOG(LogTemp, Warning,
+				   TEXT("[ROVER] phys: frameDt=%.3f substeps=%d dt=%.4f..%.4f speed=%.1fkm/h omega=%.2frad/s grounded=%d/%d maxLoad=%.0fN Z=%.0fcm"),
+				   DeltaSeconds, DiagnosticSubstepCount, DiagnosticMinSubstepDt, DiagnosticMaxSubstepDt,
+				   GetSpeedKmh(), OmegaRadPerS, GroundedWheels, Axles.Num() * 2, MaxLoadN, ChassisZ);
+		}
+		DiagnosticSubstepCount = 0;
+		DiagnosticMinSubstepDt = TNumericLimits<float>::Max();
+		DiagnosticMaxSubstepDt = 0.0f;
+	}
 
 	DrawPawnTelemetry();
 }
@@ -261,26 +319,33 @@ void AVehiclePawn::CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody)
 		return;
 	}
 
-	// Alt+Tab / pause guard: a frame after window focus loss (or a debugger break) arrives with a
-	// huge substep delta that would explode the spring-damper integration. Clamp the delta into
-	// the safe window BEFORE any compression-velocity / damper / force math, and on a pathological
-	// frame (dt > 0.1 s or ~zero) zero the damper velocity for that frame: previous compression
-	// := current compression, so no phantom impulse is injected. SimulateAxle repeats the guard
-	// as defense in depth.
-	const bool bPathologicalSubstep =
-		DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
-	const float SafeDt = FMath::Clamp(DeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
+	// Diagnostics: accumulate the REAL solver deltas on the physics thread; Tick() flushes the
+	// totals once per second. This is the ground truth for throttled / background frames.
+	++DiagnosticSubstepCount;
+	DiagnosticMinSubstepDt = FMath::Min(DiagnosticMinSubstepDt, DeltaTime);
+	DiagnosticMaxSubstepDt = FMath::Max(DiagnosticMaxSubstepDt, DeltaTime);
 
-	// Every axle runs its wheels (spring/damper/tire) + coupling + diff lock with the safe dt.
+	// Alt+Tab / pause guard: a frame after window focus loss (or a debugger break) arrives with a
+	// huge substep delta. On a pathological frame (dt > 0.1 s or ~zero) zero the damper velocity
+	// for that frame: previous compression := current compression, so no phantom impulse is
+	// injected. The RAW delta is forwarded: each level clamps it internally for the velocity
+	// math, and the wheels apply their dt-aware spring / damper stability clamps against the
+	// REAL solver step (the numerical limits depend on the actual integration step, not on a
+	// clamped value). SimulateAxle repeats the pathological guard as defense in depth.
+	const bool bResetDamperThisFrame =
+		bBackgroundFrame || DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
+	bBackgroundFrame = false;
+
+	// Every axle runs its wheels (spring/damper/tire) + coupling + diff lock with the raw dt.
 	for (UVehicleAxleComponent* Axle : Axles)
 	{
 		if (Axle)
 		{
-			if (bPathologicalSubstep)
+			if (bResetDamperThisFrame)
 			{
 				Axle->ResetDamperState();
 			}
-			Axle->SimulateAxle(SafeDt, ChassisBody);
+			Axle->SimulateAxle(DeltaTime, ChassisBody);
 		}
 	}
 }
@@ -317,43 +382,73 @@ void AVehiclePawn::ResolveAxles()
 
 void AVehiclePawn::ComputeWheelBase()
 {
-	const int32 AxleCount = Axles.Num();
-	if (AxleCount < 2)
+	SteerAnchorDistanceCm.SetNumZeroed(Axles.Num());
+
+	// Axles are sorted front-to-back: one walk collects the frontmost / rearmost STEERABLE
+	// indices plus the rearmost axle index of the whole rover.
+	int32 FrontSteerIndex = INDEX_NONE;
+	int32 RearSteerIndex = INDEX_NONE;
+	int32 RearAxleIndex = INDEX_NONE;
+	for (int32 Index = 0; Index < Axles.Num(); ++Index)
+	{
+		const UVehicleAxleComponent* Axle = Axles[Index];
+		if (!Axle)
+		{
+			continue;
+		}
+		RearAxleIndex = Index;
+		if (Axle->IsSteerable())
+		{
+			if (FrontSteerIndex == INDEX_NONE)
+			{
+				FrontSteerIndex = Index;
+			}
+			RearSteerIndex = Index;
+		}
+	}
+
+	// Nothing steers: keep the configured fallback wheelbase, no per-axle distances.
+	if (FrontSteerIndex == INDEX_NONE)
 	{
 		WheelBaseCm = FMath::Max(WheelBaseCm, 1.f);
 		return;
 	}
 
-	// Span between the frontmost and rearmost STEERABLE axles (fallback: full axle span).
-	int32 FrontIndex = INDEX_NONE;
-	int32 RearIndex = INDEX_NONE;
-	for (int32 Index = 0; Index < AxleCount; ++Index)
+	const float FrontSteerXCm = Axles[FrontSteerIndex]->GetRelativeLocation().X;
+	const float RearSteerXCm = Axles[RearSteerIndex]->GetRelativeLocation().X;
+	const float SteerSpanCm = FMath::Abs(FrontSteerXCm - RearSteerXCm);
+
+	// Turn-center anchor line (chassis-local X): the vertical line every steered wheel axis must
+	// cross. It sits on the rearmost axle while that axle does NOT steer (classic layout: steered
+	// axles ahead of fixed axles). When every axle steers there is no fixed reference, so the
+	// anchor moves half a steerable span behind the rearmost steered axle - all steered axles
+	// then stay on the same-sign, proportional side of one common turn center (no counter-steer
+	// surprises, no per-axle clamp stagger).
+	const bool bRearAxleSteerable = (RearAxleIndex == RearSteerIndex);
+	const float AnchorXCm = bRearAxleSteerable
+								? RearSteerXCm - SteerSpanCm * 0.5f
+								: Axles[RearAxleIndex]->GetRelativeLocation().X;
+
+	// Effective Ackermann wheelbase per steerable axle: its own distance to the anchor. The
+	// frontmost steered axle has the largest distance and becomes the reference, so WheelBaseCm
+	// keeps the classic bicycle-model meaning (front steered axle -> turn-center anchor). This is
+	// the fix for multi-steerable-axle desync: the old code fed every steered axle the SHORT
+	// steerable-to-steerable span as its wheelbase, which exploded the per-axle inner/outer
+	// Ackermann split (the left / right wheels of the same axle turned wildly different angles).
+	float ReferenceDistanceCm = 0.f;
+	for (int32 Index = 0; Index < Axles.Num(); ++Index)
 	{
 		const UVehicleAxleComponent* Axle = Axles[Index];
-		if (Axle && Axle->IsSteerable())
+		if (!Axle || !Axle->IsSteerable())
 		{
-			if (FrontIndex == INDEX_NONE)
-			{
-				FrontIndex = Index;
-			}
-			RearIndex = Index;
+			continue;
 		}
+		const float DistanceCm =
+			FMath::Max(FMath::Abs(Axle->GetRelativeLocation().X - AnchorXCm), 1.f);
+		SteerAnchorDistanceCm[Index] = DistanceCm;
+		ReferenceDistanceCm = FMath::Max(ReferenceDistanceCm, DistanceCm);
 	}
-	if (FrontIndex == INDEX_NONE)
-	{
-		FrontIndex = 0;
-	}
-	if (RearIndex == INDEX_NONE || RearIndex <= FrontIndex)
-	{
-		RearIndex = AxleCount - 1;
-	}
-
-	if (Axles.IsValidIndex(FrontIndex) && Axles.IsValidIndex(RearIndex) && FrontIndex != RearIndex)
-	{
-		const float FrontX = Axles[FrontIndex]->GetRelativeLocation().X;
-		const float RearX = Axles[RearIndex]->GetRelativeLocation().X;
-		WheelBaseCm = FMath::Max(FMath::Abs(RearX - FrontX), 1.f);
-	}
+	WheelBaseCm = FMath::Max(ReferenceDistanceCm, 1.f);
 }
 
 // ---------------------------------------------------------------------------
@@ -369,13 +464,27 @@ void AVehiclePawn::UpdateSteering(float DeltaSeconds)
 	CurrentSteerAngleDeg = FMath::FInterpConstantTo(CurrentSteerAngleDeg, TargetDeg, DeltaSeconds, RateDegPerS);
 	SteeringInput = FMath::Clamp(CurrentSteerAngleDeg / MaxSteerRequestDeg, -1.f, 1.f);
 
-	// Ackermann distribution happens inside each axle.
-	for (UVehicleAxleComponent* Axle : Axles)
+	// Synchronized multi-axle steering: every steerable axle scales the SAME normalized command
+	// (SteeringInput, -1..1 - the ramp progress) by its OWN MaxSteerAngleDeg, so all steerable
+	// axles start, ramp and reach full lock SIMULTANEOUSLY regardless of their individual limits.
+	// The old absolute-command distribution let each axle clamp the command mid-ramp, which made
+	// axles with different MaxSteerAngleDeg hit full lock at different times. Each axle still
+	// gets its own effective wheelbase (distance to the turn-center anchor), so the left/right
+	// Ackermann split stays proportional to the axle's real geometry instead of exploding on the
+	// short steerable-to-steerable span.
+	for (int32 Index = 0; Index < Axles.Num(); ++Index)
 	{
-		if (Axle && Axle->IsSteerable())
+		UVehicleAxleComponent* Axle = Axles[Index];
+		if (!Axle || !Axle->IsSteerable())
 		{
-			Axle->SetSteerAngle(CurrentSteerAngleDeg, WheelBaseCm);
+			continue;
 		}
+
+		const float EffectiveWheelBaseCm =
+			(SteerAnchorDistanceCm.IsValidIndex(Index) && SteerAnchorDistanceCm[Index] > KINDA_SMALL_NUMBER)
+				? SteerAnchorDistanceCm[Index]
+				: WheelBaseCm;
+		Axle->SetSteerAngleNormalized(SteeringInput, EffectiveWheelBaseCm);
 	}
 }
 

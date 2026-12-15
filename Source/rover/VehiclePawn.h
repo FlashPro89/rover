@@ -70,7 +70,9 @@ public:
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Axles")
 	TArray<TObjectPtr<UVehicleAxleComponent>> Axles;
 
-	/** Wheelbase computed from the sorted axle positions, cm (between steerable axles; fallback: full span). */
+	/** Effective Ackermann wheelbase of the frontmost (reference) steerable axle, cm: its distance
+	 *  to the steering turn-center anchor (see ComputeWheelBase). Computed from the sorted axle
+	 *  positions in BeginPlay; with a single steerable axle this is the classic bicycle wheelbase. */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Axles", meta = (Units = "cm"))
 	float WheelBaseCm = 280.f;
 
@@ -259,9 +261,10 @@ protected:
 	 *  ignores the callback and a recreated physics state drops the registration silently. */
 	FCalculateCustomPhysics OnCalculateCustomPhysics;
 
-	/** Physics thread callback: simulates every axle with the substep delta time, clamped into
-	 *  the numerically safe window (~4 ms .. ~33 ms). A pathological frame (pause / Alt+Tab,
-	 *  dt > 0.1 s or ~zero) zeroes the wheel damper velocity for that frame. */
+	/** Physics thread callback: simulates every axle with the RAW substep delta. Each level
+	 *  clamps it internally for the velocity math and applies dt-aware spring / damper stability
+	 *  clamps against the real solver step. A pathological frame (pause / Alt+Tab, dt > 0.1 s or
+	 *  ~zero) zeroes the wheel damper velocity for that frame. */
 	void CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody);
 
 private:
@@ -272,7 +275,9 @@ private:
 	/** Discover Blueprint-added axles, sort them front-to-back by local X. */
 	void ResolveAxles();
 
-	/** Compute WheelBaseCm from the sorted axle positions (steerable span, fallback: full span). */
+	/** Compute the steering geometry from the sorted axle positions: the turn-center anchor line,
+	 *  the per-steerable-axle effective wheelbases (SteerAnchorDistanceCm) and WheelBaseCm (the
+	 *  frontmost steerable axle's distance to the anchor). */
 	void ComputeWheelBase();
 
 	/** Smooth the steering input and push Ackermann angles to every steerable axle. */
@@ -315,6 +320,12 @@ private:
 	/** Smoothed steering angle sent to the steerable axles, degrees. */
 	float CurrentSteerAngleDeg = 0.f;
 
+	/** Per-axle effective Ackermann wheelbase, cm: distance from the axle to the steering
+	 *  turn-center anchor (parallel to Axles, 0 for non-steerable axles). Computed once in
+	 *  ComputeWheelBase; each steerable axle's left/right Ackermann split is built on its own
+	 *  distance instead of the short steerable-to-steerable span. */
+	TArray<float> SteerAnchorDistanceCm;
+
 	/** Default boom view cached in BeginPlay (Blueprint-overridable). Its pitch/yaw fold into
 	 *  the world-space boom rotation in UpdateCameraOrbit; the base roll is ignored (roll 0). */
 	FRotator CameraBaseRotation = FRotator::ZeroRotator;
@@ -330,6 +341,25 @@ private:
 	// Diagnostics: one-shot flags for the physics pipeline health logs.
 	bool bLoggedFirstCustomPhysics = false;
 	bool bLoggedSleepWake = false;
+
+	// ------------------------------------------------------------------
+	// Physics-rate diagnostics (accumulated on the physics thread, flushed from Tick at 1 Hz)
+	// ------------------------------------------------------------------
+
+	/** Substeps executed since the last flush. */
+	int32 DiagnosticSubstepCount = 0;
+
+	/** Min / max substep delta since the last flush, seconds. */
+	float DiagnosticMinSubstepDt = TNumericLimits<float>::Max();
+
+	float DiagnosticMaxSubstepDt = 0.0f;
+
+	/** Seconds accumulated toward the next 1 Hz diagnostics flush. */
+	float DiagnosticFlushTimer = 0.0f;
+
+	/** Set from Tick on a huge game-thread delta; CustomPhysics zeroes the wheel damper velocity
+	 *  for that frame (one stale-anchor frame cannot inject phantom compression rates). */
+	bool bBackgroundFrame = false;
 
 	// ------------------------------------------------------------------
 	// Enhanced Input handlers

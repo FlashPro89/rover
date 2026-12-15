@@ -115,6 +115,13 @@ public:
 	 */
 	void SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride);
 
+	/**
+	 * Visual-only mirror of the shared tire mesh (pushed by the owning axle for the RIGHT wheel):
+	 * yaw the mesh 180 deg around its own vertical axis so its molded outward face points away
+	 * from the chassis. Spin / camber / steering behavior is unaffected.
+	 */
+	void SetTireMeshMirrored(bool bMirrored);
+
 	/** Steer angle command for this frame, degrees. */
 	void SetSteerAngle(float Degrees);
 
@@ -128,6 +135,11 @@ public:
 	 *  suspension substep computes zero damper velocity (no phantom impulse after a huge frame).
 	 *  Physics thread only, called by UVehicleAxleComponent::ResetDamperState. */
 	void ResetDamperDelta();
+
+	/** Per-wheel sprung mass share (chassis mass / total wheels), kg. Pushed by the axle from
+	 *  AVehiclePawn::BeginPlay and consumed by the dt-aware spring / damper stability clamps in
+	 *  SimulateSuspension. 0 = fallback (chassis body mass / 8). */
+	void SetSprungMassPerWheelKg(float Kilograms);
 
 	/** Safety cap for the spring / bump-stop force of this wheel, Newtons (0 = uncapped).
 	 *  Set by the pawn from the chassis mass so a light rover cannot be launched by the bump stop. */
@@ -171,9 +183,12 @@ public:
 	 * Physics substep: recompute the suspension length from the CURRENT chassis body transform
 	 * versus the cached world contact point, then apply spring / damper / bump-stop forces and
 	 * longitudinal tire forces, and integrate the wheel spin.
+	 * Receives the RAW solver delta: it is clamped internally for the compression-velocity math
+	 * and used as-is by the dt-aware spring / damper stability clamps (their numerical limits
+	 * depend on the REAL solver step, not on the clamped value).
 	 * Must only be called from AVehiclePawn::CustomPhysics.
 	 */
-	void SimulateSuspension(float DeltaTime, FBodyInstance* ChassisBody);
+	void SimulateSuspension(float SolverDeltaTime, FBodyInstance* ChassisBody);
 
 	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin. */
 	void UpdateVisualTransform(float DeltaTime);
@@ -216,6 +231,10 @@ private:
 	// Compression velocity from the previous substep, cm/s (damper input).
 	float LastCompressionVelocityCmPerS = 0.f;
 
+	// Per-wheel sprung mass share (chassis mass / total wheels), kg. Set by the axle from
+	// AVehiclePawn::BeginPlay; feeds the dt-aware spring / damper stability clamps.
+	float SprungMassKgPerWheel = 0.f;
+
 	// One-shot damper freeze, set by ResetDamperDelta after a pathological frame (pause /
 	// Alt+Tab): the next substep computes zero compression velocity regardless of the length
 	// delta, then the flag clears itself.
@@ -223,6 +242,10 @@ private:
 
 	// Integrated visual spin angle, degrees.
 	float VisualSpinAngleDeg = 0.f;
+
+	// Mirrored tire visual (right side of an axle): UpdateVisualTransform yaws the shared tire
+	// mesh 180 deg around its own vertical axis so the molded outward face points outwards.
+	bool bTireMeshMirrored = false;
 
 	bool bDrawTelemetry = false;
 

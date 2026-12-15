@@ -27,6 +27,18 @@ constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
 constexpr float MaxDamperVelocityCmPerS = 1000.0f;
+// Compression-velocity guard window: the division for the damper velocity is clamped into
+// ~4 ms .. ~33 ms (pathological frames are already neutralized by the one-shot damper freeze
+// from AVehiclePawn::CustomPhysics / UVehicleAxleComponent::ResetDamperState). The dt-aware
+// stability clamps below use the RAW solver delta instead - their limits depend on the REAL
+// solver step, not on the clamped one.
+constexpr float MinSafeSubstepDeltaTime = 1.0f / 240.0f;
+constexpr float MaxSafeSubstepDeltaTime = 1.0f / 30.0f;
+// Numerical-stability margins of the explicit spring-damper at the CURRENT solver step dt:
+// semi-implicit Euler integration stays bounded only while c * dt / m < 2 (damper) and
+// w * dt < 2 (spring, w = sqrt(k / m)). The margins keep both products at <= 1.8.
+constexpr float DamperStabilityMargin = 0.9f;
+constexpr float SpringStabilityMargin = 0.9f;
 // Debug geometry depth priority: SDPG_Foreground renders with the depth test disabled, so the
 // telemetry lines / spheres stay visible through the chassis, terrain and obstacles.
 constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
@@ -65,6 +77,12 @@ void UVehicleWheelComponent::SetAxleConfiguration(UVehicleWheelData* InWheelData
 	}
 }
 
+void UVehicleWheelComponent::SetTireMeshMirrored(bool bMirrored)
+{
+	// Pure visual flag: UpdateVisualTransform folds it into the tire mesh rotation every tick.
+	bTireMeshMirrored = bMirrored;
+}
+
 void UVehicleWheelComponent::SetSteerAngle(float Degrees)
 {
 	EnsureDefaultConfig();
@@ -86,6 +104,12 @@ void UVehicleWheelComponent::SetBrakeTorque(float NewtonMeters)
 void UVehicleWheelComponent::SetAngularVelocity(float RadiansPerSecond)
 {
 	WheelAngularVelocity = RadiansPerSecond;
+}
+
+void UVehicleWheelComponent::SetSprungMassPerWheelKg(float Kilograms)
+{
+	// Only consumed by the numerical-stability clamps; clamped to a sane non-negative value.
+	SprungMassKgPerWheel = FMath::Max(Kilograms, 0.f);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,10 +306,10 @@ void UVehicleWheelComponent::ResetDamperDelta()
 // Physics substep (physics thread, called by AVehiclePawn::CustomPhysics)
 // ---------------------------------------------------------------------------
 
-void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* ChassisBody)
+void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInstance* ChassisBody)
 {
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
-	if (!ChassisBody || DeltaTime <= KINDA_SMALL_NUMBER)
+	if (!ChassisBody || SolverDeltaTime <= KINDA_SMALL_NUMBER)
 	{
 		return;
 	}
@@ -311,13 +335,16 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 
 	// Compression & damper velocity (cm, cm/s). Compression is x = RestLength - Length, so the
 	// compression velocity is the NEGATED length rate: positive while the suspension compresses.
-	// One-shot freeze after a pathological frame (pause / Alt+Tab, see ResetDamperDelta): the
-	// damper sees zero velocity for that substep, so it cannot fire a phantom impulse.
+	// The velocity division uses the clamped SafeDt (guards against ~zero / huge frames); the
+	// RAW solver delta is reserved for the stability clamps below. One-shot freeze after a
+	// pathological frame (pause / Alt+Tab, see ResetDamperDelta): the damper sees zero velocity
+	// for that substep, so it cannot fire a phantom impulse.
+	const float SafeDt = FMath::Clamp(SolverDeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
 	const float CompressionCm = FMath::Max(0.f, Cfg.RestLengthCm - LengthCm);
 	const float CompressionVelocityCmPerS =
 		bFreezeDamperNextSubstep
 			? 0.f
-			: FMath::Clamp((LastSuspensionLengthCm - LengthCm) / DeltaTime, -MaxDamperVelocityCmPerS,
+			: FMath::Clamp((LastSuspensionLengthCm - LengthCm) / SafeDt, -MaxDamperVelocityCmPerS,
 						   MaxDamperVelocityCmPerS);
 	bFreezeDamperNextSubstep = false;
 	LastSuspensionLengthCm = LengthCm;
@@ -325,17 +352,42 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	Compression01 = FMath::Clamp(CompressionCm / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
 
 	// ---------------------------------------------------------------
+	// Numerical-stability clamps against the REAL solver step. The suspension is an explicit
+	// spring-damper: semi-implicit Euler integration explodes once c * dt / m >= 2 (damper) or
+	// w * dt >= 2 (spring, w = sqrt(k / m)). Both thresholds sit just below MaxPhysicsDeltaTime
+	// (1/30 s), which is exactly why a throttled / unfocused-editor frame shook the rover apart.
+	// The clamps use the per-wheel sprung mass share (a conservative lower bound of the true
+	// contact-point effective mass) and are a NO-OP for dt <= 1/60 s with the default tuning.
+	// ---------------------------------------------------------------
+	const float MassKg = (SprungMassKgPerWheel > KINDA_SMALL_NUMBER)
+		? SprungMassKgPerWheel
+		: ChassisBody->GetBodyMass() / 8.0f; // fallback: the 8-wheel project layout
+	const float DamperRateLimit = DamperStabilityMargin * 2.0f * MassKg / (100.0f * SolverDeltaTime);
+	// Static-support floor for the total spring budget: the suspension must still hold its weight
+	// share within the designed travel at extreme deltas, otherwise the chassis sags onto the
+	// ground and the collision solver starts fighting the springs (rocking / flipping on
+	// throttled frames). 2x weight share / travel ~ the ride sits at half travel at worst.
+	const float SpringRateFloorNPerCm = (2.0f * MassKg * 9.81f) / FMath::Max(Cfg.TravelLengthCm, 1.0f);
+	const float SpringRateLimitTotal = FMath::Max(
+		MassKg * FMath::Square(SpringStabilityMargin * 2.0f / SolverDeltaTime) / 100.0f,
+		SpringRateFloorNPerCm);
+	const float DamperRateNPerCmPerS = FMath::Min(Cfg.DamperRateNPerCmPerS, DamperRateLimit);
+	const float SpringRateNPerCm = FMath::Min(Cfg.SpringRateNPerCm, SpringRateLimitTotal);
+	// The bump stop shares the total-rate budget: spring + bump stop stay under the limit.
+	const float BumpStopRateNPerCm =
+		FMath::Min(Cfg.BumpStopStiffnessNPerCm, FMath::Max(SpringRateLimitTotal - SpringRateNPerCm, 0.0f));
+
+	// ---------------------------------------------------------------
 	// Hooke spring + damper with bump/rebound limits (N).
 	// F = k * compression + c * compression_velocity (pushes the chassis away from the ground);
 	// the damper term must resist BOTH compression and rebound - a wrong sign pumps energy in.
 	// ---------------------------------------------------------------
-	float SuspensionForceN =
-		Cfg.SpringRateNPerCm * CompressionCm + Cfg.DamperRateNPerCmPerS * CompressionVelocityCmPerS;
+	float SuspensionForceN = SpringRateNPerCm * CompressionCm + DamperRateNPerCmPerS * CompressionVelocityCmPerS;
 	const float OverTravelCm = CompressionCm - Cfg.TravelLengthCm;
 	if (OverTravelCm > 0.f)
 	{
 		// Bump stop: extra stiff spring beyond the designed travel.
-		SuspensionForceN += Cfg.BumpStopStiffnessNPerCm * OverTravelCm;
+		SuspensionForceN += BumpStopRateNPerCm * OverTravelCm;
 	}
 	SuspensionForceN = FMath::Max(0.f, SuspensionForceN); // the suspension can only push
 	// Mass-relative safety ceiling: a light rover must not be launched into orbit by the bump
@@ -411,15 +463,21 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	// Wheel spin integration: inertia kg*m^2, torques N*m.
 	// ---------------------------------------------------------------
 	// Ground reaction torque on the wheel: -F * R (N -> N*m: * R / 100).
-	float NetTorqueNm = DriveTorqueNm - AppliedForceN * Cfg.WheelRadiusCm * NewtonsPerCmToNewtonMeters;
-	NetTorqueNm -= BrakeTorqueNm * FMath::Sign(WheelAngularVelocity);
-	WheelAngularVelocity += (NetTorqueNm / FMath::Max(Cfg.WheelInertia, 0.01f)) * DeltaTime;
+	const float NetTorqueNm = DriveTorqueNm - AppliedForceN * Cfg.WheelRadiusCm * NewtonsPerCmToNewtonMeters;
+	WheelAngularVelocity += (NetTorqueNm / FMath::Max(Cfg.WheelInertia, 0.01f)) * SafeDt;
+
+	// Brake opposes the spin: integrate the deceleration but never let it flip the spin sign
+	// within one substep. The sign() friction is rigid, and at large substep deltas (throttled /
+	// unfocused-editor frames) it would buzz around zero instead of bringing the wheel to rest.
+	const float BrakeDeltaOmega = BrakeTorqueNm / FMath::Max(Cfg.WheelInertia, 0.01f) * SafeDt;
+	const float BrakingDeltaOmega = FMath::Min(BrakeDeltaOmega, FMath::Abs(WheelAngularVelocity));
+	WheelAngularVelocity -= FMath::Sign(WheelAngularVelocity) * BrakingDeltaOmega;
 
 	if (bIsGrounded)
 	{
 		// Static friction binds the spin to the rolling speed while within the traction limit;
 		// any surplus (wheelspin / lock-up) survives as slip because the coupling is finite.
-		WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, DeltaTime, RollingCouplingRate);
+		WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, RollingCouplingRate);
 	}
 }
 
@@ -454,8 +512,14 @@ void UVehicleWheelComponent::UpdateVisualTransform(float DeltaTime)
 	const FQuat SpinQuat(FVector::YAxisVector, FMath::DegreesToRadians(VisualSpinAngleDeg));
 	const FQuat CamberQuat(FVector::XAxisVector, FMath::DegreesToRadians(CamberDeg));
 
+	// Mirrored side (right wheels of an axle): the shared tire asset is modeled with its outward
+	// face to ONE side, so yaw it 180 deg around the vertical axis. The flip is the INNERMOST
+	// factor (mesh-local, applied before spin / camber / steer): the rolling direction and the
+	// camber tilt stay identical to the non-mirrored side, only the face points the other way.
+	const FQuat MirrorQuat = bTireMeshMirrored ? FQuat(FVector::ZAxisVector, PI) : FQuat::Identity;
+
 	TireMesh->SetRelativeLocation(FVector(ArcOffsetCm, 0.f, -SuspensionLengthCm));
-	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat);
+	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat * MirrorQuat);
 }
 
 void UVehicleWheelComponent::TickComponent(float DeltaTime, ELevelTick TickType,

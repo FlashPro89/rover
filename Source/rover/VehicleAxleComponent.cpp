@@ -84,10 +84,14 @@ void UVehicleAxleComponent::ApplySharedWheelConfiguration()
 	if (LeftWheel)
 	{
 		LeftWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+		LeftWheel->SetTireMeshMirrored(false); // left = shared tire mesh as modeled
 	}
 	if (RightWheel)
 	{
 		RightWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+		// The shared tire mesh shows its molded face outwards on one side only: mirror the right
+		// one (visual-only 180 deg yaw) so the pair never exposes the backface from outside.
+		RightWheel->SetTireMeshMirrored(bMirrorRightTireMesh);
 	}
 }
 
@@ -171,6 +175,15 @@ void UVehicleAxleComponent::SetSteerAngle(float Degrees, float WheelBaseCm)
 	}
 }
 
+void UVehicleAxleComponent::SetSteerAngleNormalized(float NormalizedCommand, float WheelBaseCm)
+{
+	// Synchronized multi-axle steering: scale the shared -1..1 command by THIS axle's own limit,
+	// so every steerable axle starts, ramps and reaches full lock at the same input. The old
+	// absolute-command distribution clamped each axle mid-ramp, which made axles with different
+	// MaxSteerAngleDeg hit full lock at different times.
+	SetSteerAngle(FMath::Clamp(NormalizedCommand, -1.f, 1.f) * FMath::Max(MaxSteerAngleDeg, 0.f), WheelBaseCm);
+}
+
 void UVehicleAxleComponent::SetDriveTorque(float TorquePerWheelNm)
 {
 	if (LeftWheel)
@@ -218,6 +231,19 @@ void UVehicleAxleComponent::ResetDamperState()
 	if (RightWheel)
 	{
 		RightWheel->ResetDamperDelta();
+	}
+}
+
+void UVehicleAxleComponent::SetSprungMassPerWheelKg(float Kilograms)
+{
+	// Forwarded once (static data): both wheels use it for the dt-aware stability clamps.
+	if (LeftWheel)
+	{
+		LeftWheel->SetSprungMassPerWheelKg(Kilograms);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetSprungMassPerWheelKg(Kilograms);
 	}
 }
 
@@ -295,9 +321,9 @@ float UVehicleAxleComponent::ComputeEffectiveSuspensionCapN() const
 
 void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody)
 {
-	// Alt+Tab / hitch guard (defense-in-depth duplicate of AVehiclePawn::CustomPhysics): clamp
-	// the substep delta BEFORE any compression-velocity / damper / force math; on a pathological
-	// frame (dt > 0.1 s or ~zero) zero the damper velocity so no phantom impulse is injected.
+	// Alt+Tab / hitch guard (defense-in-depth duplicate of AVehiclePawn::CustomPhysics): on a
+	// pathological frame (dt > 0.1 s or ~zero) zero the damper velocity so no phantom impulse is
+	// injected; SafeDt below guards the compression-velocity / coupling math.
 	const bool bPathologicalDeltaTime =
 		DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
 	const float SafeDt = FMath::Clamp(DeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
@@ -318,17 +344,20 @@ void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* Chassis
 		RightWheel->MaxSuspensionForceN = EffectiveCapN;
 	}
 
-	// 1) Spring / damper / tire forces of both wheels inside the chassis substep.
+	// 1) Spring / damper / tire forces of both wheels inside the chassis substep. The wheels get
+	//    the RAW solver delta: they clamp it internally for the compression-velocity math and
+	//    apply their dt-aware spring / damper stability clamps against the REAL solver step.
 	if (LeftWheel)
 	{
-		LeftWheel->SimulateSuspension(SafeDt, ChassisBody);
+		LeftWheel->SimulateSuspension(DeltaTime, ChassisBody);
 	}
 	if (RightWheel)
 	{
-		RightWheel->SimulateSuspension(SafeDt, ChassisBody);
+		RightWheel->SimulateSuspension(DeltaTime, ChassisBody);
 	}
-	// 2) AxleDependency force transfer (anti-roll bar / solid axle beam).
-	ApplyCouplingForces(ChassisBody);
+	// 2) AxleDependency force transfer (anti-roll bar / solid axle beam), capped like the
+	//    suspension itself so an extreme articulation spike cannot bypass the ceiling.
+	ApplyCouplingForces(ChassisBody, EffectiveCapN);
 	// 3) Inter-wheel differential lock.
 	CoupleWheelSpeeds(SafeDt);
 }
@@ -337,7 +366,7 @@ void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* Chassis
 // AxleDependency coupling (anti-roll bar / solid beam)
 // ---------------------------------------------------------------------------
 
-void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody)
+void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody, float MaxForcePerWheelN)
 {
 	if (!ChassisBody || !LeftWheel || !RightWheel)
 	{
@@ -363,8 +392,14 @@ void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody)
 
 	// Force proportional to the left/right compression difference: it loads the more
 	// compressed wheel and unloads the other, resisting roll (net vertical force stays 0).
+	// Clamped to the same per-wheel vertical ceiling as the suspension itself: the hard cap
+	// keeps an extreme articulation spike from bypassing the numerical-stability limit.
 	const float DeltaCompressionCm = LeftWheel->GetCompressionCm() - RightWheel->GetCompressionCm();
-	const float TransferForceN = AntiRollBarStiffnessNPerCm * DeltaCompressionCm * CouplingWeight;
+	float TransferForceN = AntiRollBarStiffnessNPerCm * DeltaCompressionCm * CouplingWeight;
+	if (MaxForcePerWheelN > KINDA_SMALL_NUMBER)
+	{
+		TransferForceN = FMath::Clamp(TransferForceN, -MaxForcePerWheelN, MaxForcePerWheelN);
+	}
 	if (FMath::IsNearlyZero(TransferForceN))
 	{
 		return;

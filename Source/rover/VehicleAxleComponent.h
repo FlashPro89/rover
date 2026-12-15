@@ -55,6 +55,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle")
 	TObjectPtr<UStaticMesh> TireMeshOverride = nullptr;
 
+	/**
+	 * Yaw the RIGHT wheel's tire mesh 180 deg around its vertical axis: a single shared tire
+	 * asset is modeled with its outward face to one side, so the right side would otherwise show
+	 * the backface. Disable for a side-symmetric mesh.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Visual")
+	bool bMirrorRightTireMesh = true;
+
 	// ------------------------------------------------------------------
 	// Geometry
 	// ------------------------------------------------------------------
@@ -126,6 +134,15 @@ public:
 	 */
 	void SetSteerAngle(float Degrees, float WheelBaseCm);
 
+	/**
+	 * Normalized steer command for this frame, -1..1. Every steerable axle scales the SAME
+	 * normalized command by its OWN MaxSteerAngleDeg, so multiple steerable axles always start,
+	 * ramp and reach full lock SIMULTANEOUSLY (synchronized multi-axle steering) while each axle
+	 * still respects its individual limit. WheelBaseCm is THIS axle's effective distance to the
+	 * turn-center anchor: it scales the left/right Ackermann split to the axle's real geometry.
+	 */
+	void SetSteerAngleNormalized(float NormalizedCommand, float WheelBaseCm);
+
 	/** Drive torque command for this frame, N*m per wheel. */
 	void SetDriveTorque(float TorquePerWheelNm);
 
@@ -140,6 +157,10 @@ public:
 	 *  (previous compression := current compression). Physics thread only, called by
 	 *  AVehiclePawn::CustomPhysics when the incoming substep delta is pathological. */
 	void ResetDamperState();
+
+	/** Per-wheel sprung mass share (chassis mass / total wheels), kg. Pushed by AVehiclePawn::BeginPlay
+	 *  and forwarded to both wheels for the dt-aware spring / damper stability clamps. */
+	void SetSprungMassPerWheelKg(float Kilograms);
 
 	/** Average spin of both wheels, rad/s (the powertrain derives its RPM from this). */
 	float GetAverageAngularVelocity() const;
@@ -168,10 +189,11 @@ public:
 	void UpdateSuspensionSweeps();
 
 	/** Physics substep: wheels (spring/damper/tire) + AxleDependency coupling + diff-lock coupling.
-	 *  The substep dt is clamped into the numerically safe window (~4 ms .. ~33 ms) before any
-	 *  compression-velocity / damper / force math; a pathological frame (pause / Alt+Tab,
-	 *  dt > 0.1 s or ~zero) zeroes the damper velocity for that frame. Also enforces the hard
-	 *  per-wheel vertical-force ceiling (3.5 g of the chassis weight share). */
+	 *  Receives the RAW solver delta: the wheels clamp it internally for the compression-velocity
+	 *  math and apply their dt-aware spring / damper stability clamps against the real solver
+	 *  step; a pathological frame (pause / Alt+Tab, dt > 0.1 s or ~zero) zeroes the damper
+	 *  velocity for that frame. Also enforces the hard per-wheel vertical-force ceiling
+	 *  (3.5 g of the chassis weight share) on the suspension AND the AxleDependency transfer. */
 	void SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody);
 
 protected:
@@ -207,8 +229,9 @@ private:
 	/** Effective per-wheel vertical-force ceiling: min(tuned cap, hard numerical cap). */
 	float ComputeEffectiveSuspensionCapN() const;
 
-	/** AxleDependency force transfer (anti-roll bar / solid beam) between the two wheels. */
-	void ApplyCouplingForces(FBodyInstance* ChassisBody);
+	/** AxleDependency force transfer (anti-roll bar / solid beam) between the two wheels, clamped
+	 *  to MaxForcePerWheelN (the same vertical-force ceiling as the suspension itself). */
+	void ApplyCouplingForces(FBodyInstance* ChassisBody, float MaxForcePerWheelN);
 
 	/** bAxleDiffLocked: blend the two wheel spin states toward each other. */
 	void CoupleWheelSpeeds(float DeltaTime);
