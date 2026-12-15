@@ -11,6 +11,12 @@
 
 namespace
 {
+// Wheel speed below which the auto brake hold may engage during the R <-> D delay (wheel RPM;
+// ~1.5 km/h at a 40 cm rolling radius).
+constexpr float AutoHoldWheelRPM = 10.f;
+// Throttle deadzone around neutral for the auto brake hold engage / release checks.
+constexpr float AutoHoldThrottleThreshold = 0.05f;
+
 /** Weighted average driven wheel speed (rad/s); grounded wheels dominate the weight. */
 float ComputeAverageWheelOmega(const TArray<TObjectPtr<UVehicleAxleComponent>>& InAxles)
 {
@@ -98,6 +104,8 @@ void UVehiclePowertrainComponent::Initialize(const TArray<UVehicleAxleComponent*
 	}
 	CurrentGear = 1;
 	ShiftCooldownTimer = 0.f;
+	DirectionShiftTimer = 0.f;
+	bAutoBrakeHold = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -197,16 +205,27 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 		TorqueNm = 150.f + 150.f * FMath::Sin(X * PI);
 	}
 
-	// Closed throttle scales the torque down and adds engine braking at speed.
-	const float Throttle01 = FMath::Max(0.f, CurrentThrottle);
-	const float EngineBrakeNm =
-		(1.f - Throttle01) * Engine.EngineBrakingTorqueNm * (CurrentRPM / FMath::Max(Engine.MaxRPM, 1.f));
+	// Torque production follows the throttle in the direction of the ENGAGED gear: forward gears
+	// use positive throttle, reverse uses the magnitude of the negative throttle (the negative
+	// reverse gear ratio inverts the direction downstream). Without the reverse branch, holding
+	// S never produces reverse drive torque - the closed-throttle engine braking torque leaks
+	// through R as a small FORWARD push instead of propelling the rover backwards.
+	const bool bInReverseGear = (CurrentGear == 0);
+	const float Throttle01 =
+		bInReverseGear ? FMath::Max(0.f, -CurrentThrottle) : FMath::Max(0.f, CurrentThrottle);
+
+	// Engine braking fades to zero at idle: a standing rover no longer spins the engine above
+	// idle, and a constant idle-level braking torque through the gearbox would fight a full
+	// stop and creep the chassis instead of holding zero speed.
+	const float EngineBrakeFactor =
+		FMath::Clamp((CurrentRPM - Engine.IdleRPM) / FMath::Max(Engine.MaxRPM - Engine.IdleRPM, 1.f), 0.f, 1.f);
+	const float EngineBrakeNm = (1.f - Throttle01) * Engine.EngineBrakingTorqueNm * EngineBrakeFactor;
 
 	CurrentEngineTorqueNm =
 		FMath::Clamp(TorqueNm * Throttle01 - EngineBrakeNm, -Engine.EngineBrakingTorqueNm, FMath::Max(TorqueNm, 0.f));
 }
 
-void UVehiclePowertrainComponent::UpdateGearing(float /*DeltaTime*/)
+void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 {
 	const UVehicleTransmissionData& Trans = GetTransmissionConfig();
 	if (!Trans.bAutoGearbox || Trans.GearRatios.Num() == 0)
@@ -214,22 +233,43 @@ void UVehiclePowertrainComponent::UpdateGearing(float /*DeltaTime*/)
 		return;
 	}
 
-	// Reverse / forward selection: only around a standstill to avoid grinding gears.
+	// Reverse / forward selection: only around a standstill to avoid grinding gears, and the
+	// R <-> D direction change runs through DirectionShiftDelay like a real automatic gearbox.
 	const float WheelOmega = ComputeAverageWheelOmega(DrivenAxles);
 	const float WheelRPM = FMath::Abs(WheelOmega) * RadiansPerSecondToRPM;
-	const bool bReverseIntent = CurrentThrottle < -0.05f;
+	const bool bReverseIntent = CurrentThrottle < -AutoHoldThrottleThreshold;
+	const bool bDirectionRequested = (bReverseIntent && CurrentGear != 0) || (!bReverseIntent && CurrentGear == 0);
 
-	if (bReverseIntent && CurrentGear != 0 && WheelRPM < 60.f)
+	// Any throttle touch (forward or reverse) releases the auto brake hold.
+	if (bAutoBrakeHold && FMath::Abs(CurrentThrottle) >= AutoHoldThrottleThreshold)
 	{
-		CurrentGear = 0;
-		ShiftCooldownTimer = Trans.ShiftCooldown;
-		return;
+		bAutoBrakeHold = false;
 	}
-	if (!bReverseIntent && CurrentGear == 0 && WheelRPM < 60.f)
+
+	// Arm the R <-> D delay when a new direction is requested around a standstill.
+	if (bDirectionRequested && WheelRPM < 60.f && DirectionShiftTimer <= 0.f)
 	{
-		CurrentGear = 1;
-		ShiftCooldownTimer = Trans.ShiftCooldown;
-		return;
+		DirectionShiftTimer = DirectionShiftDelay;
+	}
+
+	if (DirectionShiftTimer > 0.f)
+	{
+		DirectionShiftTimer = FMath::Max(0.f, DirectionShiftTimer - DeltaTime);
+
+		// Auto brake hold: throttle released while nearly stopped during the R <-> D delay
+		// engages the hold; it stays latched until the next throttle touch (release above).
+		if (!bAutoBrakeHold && WheelRPM < AutoHoldWheelRPM && FMath::Abs(CurrentThrottle) < AutoHoldThrottleThreshold)
+		{
+			bAutoBrakeHold = true;
+		}
+
+		if (DirectionShiftTimer <= 0.f)
+		{
+			// Delay expired: engage the gear matching the CURRENT throttle intent.
+			CurrentGear = bReverseIntent ? 0 : 1;
+			ShiftCooldownTimer = Trans.ShiftCooldown;
+		}
+		return; // forward gear spreading waits until the direction shift is done
 	}
 
 	if (CurrentGear <= 0 || ShiftCooldownTimer > 0.f)

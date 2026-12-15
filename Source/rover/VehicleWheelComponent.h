@@ -113,6 +113,10 @@ public:
 	/** Brake torque command for this frame, N*m per wheel. */
 	void SetBrakeTorque(float NewtonMeters);
 
+	/** Safety cap for the spring / bump-stop force of this wheel, Newtons (0 = uncapped).
+	 *  Set by the pawn from the chassis mass so a light rover cannot be launched by the bump stop. */
+	float MaxSuspensionForceN = 0.f;
+
 	float GetAngularVelocity() const
 	{
 		return WheelAngularVelocity;
@@ -174,6 +178,8 @@ private:
 
 	// Contact data cached on the game thread by UpdateSuspensionSweep().
 	bool bSweepHitCached = false;
+	// Diagnostics: logs the very first sweep result of this wheel.
+	bool bLoggedFirstSweep = false;
 	FVector CachedImpactPoint = FVector::ZeroVector; // world space contact point
 	FVector CachedImpactNormal = FVector::UpVector;	 // world space contact normal
 	TWeakObjectPtr<UPhysicalMaterial> CachedPhysMaterial;

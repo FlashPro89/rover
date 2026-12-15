@@ -195,6 +195,12 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "0.2"))
 	float RollingResistanceCoeff = 0.015f;
 
+	/** Lateral slip speed (cm/s) at which the lateral tire force saturates at the traction limit.
+	 *  Lower = grippier / more aggressive lateral damping; higher = slidey. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "10", UIMin = "30", UIMax = "300", Units = "cm/s"))
+	float LateralGripSpeedCmPerS = 100.f;
+
 	/** Optional curve mapping the surface friction to a rolling resistance multiplier. Fallback: constant 1. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire")
 	TObjectPtr<UCurveFloat> RollingResistanceCurve = nullptr;

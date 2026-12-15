@@ -9,6 +9,7 @@
 #include "GameFramework/Actor.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "PhysicsEngine/BodyInstance.h"
+#include "UObject/Class.h"
 
 namespace
 {
@@ -22,6 +23,9 @@ constexpr float NewtonsPerCmToNewtonMeters = 0.01f;
 constexpr float RollingCouplingRate = 12.0f;
 // Deadzone (cm/s) that smooths the brake direction sign around a standstill.
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
+// Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
+// cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
+constexpr float MaxDamperVelocityCmPerS = 1000.0f;
 } // namespace
 
 UVehicleWheelComponent::UVehicleWheelComponent()
@@ -229,6 +233,19 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 	Compression01 =
 		FMath::Clamp((Cfg.RestLengthCm - SuspensionLengthCm) / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
 
+	// Diagnostics: log the very first sweep of this wheel - a permanently grounded=0 means the
+	// trace channel misses the ground (change Sweep Channel in the BP or fix the ground collision).
+	if (!bLoggedFirstSweep)
+	{
+		bLoggedFirstSweep = true;
+		const UEnum* ChannelEnum = StaticEnum<ECollisionChannel>();
+		const FString ChannelName = ChannelEnum
+										? ChannelEnum->GetNameStringByValue(SweepChannel.GetValue())
+										: FString::FromInt(SweepChannel.GetValue());
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] %s sweep: channel=%s grounded=%d length=%.1fcm"), *GetName(),
+			   *ChannelName, bIsGrounded ? 1 : 0, SuspensionLengthCm);
+	}
+
 	DrawDebugTelemetry(); // game thread only; internally checks the flag
 }
 
@@ -263,16 +280,20 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	}
 	SuspensionLengthCm = LengthCm;
 
-	// Compression & damper velocity (cm, cm/s).
+	// Compression & damper velocity (cm, cm/s). Compression is x = RestLength - Length, so the
+	// compression velocity is the NEGATED length rate: positive while the suspension compresses.
 	const float CompressionCm = FMath::Max(0.f, Cfg.RestLengthCm - LengthCm);
-	const float CompressionVelocityCmPerS = (LengthCm - LastSuspensionLengthCm) / DeltaTime;
+	const float CompressionVelocityCmPerS =
+		FMath::Clamp((LastSuspensionLengthCm - LengthCm) / DeltaTime, -MaxDamperVelocityCmPerS,
+					 MaxDamperVelocityCmPerS);
 	LastSuspensionLengthCm = LengthCm;
 	LastCompressionVelocityCmPerS = CompressionVelocityCmPerS;
 	Compression01 = FMath::Clamp(CompressionCm / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
 
 	// ---------------------------------------------------------------
 	// Hooke spring + damper with bump/rebound limits (N).
-	// F = -k * compression - c * velocity (pushing the chassis away).
+	// F = k * compression + c * compression_velocity (pushes the chassis away from the ground);
+	// the damper term must resist BOTH compression and rebound - a wrong sign pumps energy in.
 	// ---------------------------------------------------------------
 	float SuspensionForceN =
 		Cfg.SpringRateNPerCm * CompressionCm + Cfg.DamperRateNPerCmPerS * CompressionVelocityCmPerS;
@@ -283,6 +304,12 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 		SuspensionForceN += Cfg.BumpStopStiffnessNPerCm * OverTravelCm;
 	}
 	SuspensionForceN = FMath::Max(0.f, SuspensionForceN); // the suspension can only push
+	// Mass-relative safety ceiling: a light rover must not be launched into orbit by the bump
+	// stop (MaxSuspensionForceN is set by the pawn from the chassis mass; 0 = uncapped).
+	if (MaxSuspensionForceN > KINDA_SMALL_NUMBER)
+	{
+		SuspensionForceN = FMath::Min(SuspensionForceN, MaxSuspensionForceN);
+	}
 	NormalLoadN = SuspensionForceN;
 
 	const FVector ContactPoint = bSweepHitCached ? CachedImpactPoint : (HardpointWorld + DownWorld * LengthCm);
@@ -293,9 +320,10 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 	}
 
 	// ---------------------------------------------------------------
-	// Longitudinal forces: drive, brake, rolling resistance (N).
+	// Tire forces: longitudinal (drive, brake, rolling resistance) + lateral grip (N).
 	// ---------------------------------------------------------------
 	float AppliedForceN = 0.f;
+	float LateralForceN = 0.f;
 	float RollingOmega = WheelAngularVelocity;
 	if (bIsGrounded && NormalLoadN > KINDA_SMALL_NUMBER)
 	{
@@ -304,6 +332,10 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 		const FVector ContactVelocity =
 			BodyVelocity + FVector::CrossProduct(BodyOmega, ContactPoint - ChassisBody->GetCOMPosition());
 		const float SpeedAlongRollCmS = FVector::DotProduct(ContactVelocity, ForwardWorld);
+
+		// Wheel lateral axis: the steered wheel rolls along ForwardWorld, slides along RightWorld.
+		const FVector RightWorld = FVector::CrossProduct(ForwardWorld, DownWorld).GetSafeNormal();
+		const float LateralSpeedCmS = FVector::DotProduct(ContactVelocity, RightWorld);
 
 		const float WheelRadiusCm = FMath::Max(Cfg.WheelRadiusCm, 1.f);
 		// Requested drive force: T[N*m] -> N at a radius in cm: F = T * 100 / R.
@@ -315,12 +347,27 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 		RequestedForceN -=
 			FMath::Sign(SpeedAlongRollCmS) * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
 
-		// Friction circle (longitudinal slice): clamp to the available grip.
+		// Friction circle: longitudinal and lateral demands share the available grip. Without the
+		// lateral term nothing resists sideways slip and the rover drifts like on ice: braking
+		// only fights the forward component of the velocity.
 		const float TractionLimitN = FMath::Max(SurfaceFriction * NormalLoadN, 0.f);
 		AppliedForceN = FMath::Clamp(RequestedForceN, -TractionLimitN, TractionLimitN);
+		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
+		const float LateralDemandN = -LateralSpeedCmS * (TractionLimitN / LateralSaturationSpeed);
+		LateralForceN = FMath::Clamp(LateralDemandN, -TractionLimitN, TractionLimitN);
+		const float CombinedAbsN = FMath::Sqrt(AppliedForceN * AppliedForceN + LateralForceN * LateralForceN);
+		if (CombinedAbsN > TractionLimitN)
+		{
+			// Combined slip exceeds the circle: scale both components down to the limit.
+			const float GripScale = TractionLimitN / CombinedAbsN;
+			AppliedForceN *= GripScale;
+			LateralForceN *= GripScale;
+		}
 
 		// Force on the chassis at the contact patch. N -> native (* 100.f).
-		ChassisBody->AddForceAtPosition(ForwardWorld * (AppliedForceN * NewtonsToNative), ContactPoint);
+		const FVector TireForce = ForwardWorld * (AppliedForceN * NewtonsToNative) +
+										  RightWorld * (LateralForceN * NewtonsToNative);
+		ChassisBody->AddForceAtPosition(TireForce, ContactPoint);
 
 		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
 		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;

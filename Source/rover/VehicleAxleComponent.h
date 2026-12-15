@@ -118,6 +118,9 @@ public:
 	/** Brake torque command for this frame, N*m per wheel. */
 	void SetBrakeTorque(float TorquePerWheelNm);
 
+	/** Safety cap for the spring / bump-stop force of both wheels, Newtons (0 = uncapped). */
+	void SetMaxSuspensionForceN(float Newtons);
+
 	/** Average spin of both wheels, rad/s (the powertrain derives its RPM from this). */
 	float GetAverageAngularVelocity() const;
 

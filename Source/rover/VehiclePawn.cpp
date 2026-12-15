@@ -18,6 +18,7 @@
 #include "InputMappingContext.h"
 #include "InputModifiers.h"
 #include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 
 namespace
 {
@@ -28,6 +29,7 @@ constexpr float MaxSteerRequestDeg = 45.f;
 AVehiclePawn::AVehiclePawn()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickGroup = TG_PrePhysics; // sweeps + forces are queued before each physics tick
 
 	// Chassis root with physics simulation enabled.
 	Chassis = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Chassis"));
@@ -69,22 +71,41 @@ void AVehiclePawn::BeginPlay()
 {
 	Super::BeginPlay();
 
-	// Chassis body tuning: mass override + lowered center of mass for stability.
+	// Chassis body tuning: collision + physics on, CCD, sleeping disabled, mass override and a
+	// lowered center of mass for stability. A sleeping body stops receiving the custom physics
+	// substep callback (and ignores AddCustomPhysics), which would kill the springs.
 	if (Chassis)
 	{
+		Chassis->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 		Chassis->SetSimulatePhysics(true);
 		if (FBodyInstance* ChassisBody = Chassis->GetBodyInstance())
 		{
+			ChassisBody->bUseCCD = true;
+			ChassisBody->CustomSleepThresholdMultiplier = 0.f; // never fall asleep
 			ChassisBody->SetMassOverride(ChassisMassKg, true);
 			ChassisBody->COMNudge = CenterOfMassOffset; // COMNudge is a member vector, not a function
 			ChassisBody->UpdateMassProperties();
 		}
+		Chassis->WakeRigidBody();
 	}
 
 	// Axles: auto-discover, sort front-to-back by local X, compute the wheelbase.
 	ResolveAxles();
 	ComputeWheelBase();
 	SetupCameraRig();
+
+	// Suspension safety cap: per-wheel ceiling = that wheel's chassis weight share * MaxSuspensionGForce.
+	// A light rover (300 kg) on stiff bump stops would otherwise be launched into orbit.
+	const int32 WheelCount = FMath::Max(Axles.Num() * 2, 1);
+	const float PerWheelMassKg = ChassisMassKg / static_cast<float>(WheelCount);
+	const float MaxPerWheelForceN = PerWheelMassKg * 9.81f * MaxSuspensionGForce;
+	for (UVehicleAxleComponent* Axle : Axles)
+	{
+		if (Axle)
+		{
+			Axle->SetMaxSuspensionForceN(MaxPerWheelForceN);
+		}
+	}
 
 	// Wire the driven axles into the powertrain (center differential consumers).
 	if (Powertrain)
@@ -107,11 +128,39 @@ void AVehiclePawn::BeginPlay()
 		OnCalculateCustomPhysics.BindUObject(this, &AVehiclePawn::CustomPhysics);
 		Chassis->GetBodyInstance()->AddCustomPhysics(OnCalculateCustomPhysics);
 	}
+
+	// Diagnostics (ROVER): one-shot health snapshot of the suspension physics pipeline.
+	// If "[ROVER] CustomPhysics running" never appears in the log, the delegate is not firing
+	// (usually because solver substepping is disabled in Project Settings -> Physics).
+	const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
+	UE_LOG(LogTemp, Warning,
+		   TEXT("[ROVER] BeginPlay: axles=%d massOverride=%.1fkg body=%s substepping=%d maxSubsteps=%d"),
+		   Axles.Num(), ChassisMassKg,
+		   (Chassis && Chassis->GetBodyInstance() != nullptr) ? TEXT("ok") : TEXT("NULL"),
+		   PhysSettings->bSubstepping ? 1 : 0, PhysSettings->MaxSubsteps);
 }
 
 void AVehiclePawn::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+
+	// The rover is held ONLY by suspension forces (the wheels are visual, they have no physics
+	// contacts). A sleeping chassis ignores the substep callback and a recreated physics state
+	// drops the registration silently, so keep the body awake and re-register the delegate every
+	// frame. Re-registering the already-bound delegate is idempotent (one delegate per body).
+	if (Chassis && Chassis->IsSimulatingPhysics())
+	{
+		Chassis->WakeRigidBody();
+		if (FBodyInstance* ChassisBody = Chassis->GetBodyInstance())
+		{
+			ChassisBody->AddCustomPhysics(OnCalculateCustomPhysics);
+		}
+		if (!bLoggedSleepWake)
+		{
+			bLoggedSleepWake = true;
+			UE_LOG(LogTemp, Warning, TEXT("[ROVER] Chassis kept awake + custom physics re-registered every tick"));
+		}
+	}
 
 	// Game thread pipeline: steering -> driving inputs -> contact sweeps -> powertrain.
 	UpdateSteering(DeltaSeconds);
@@ -177,6 +226,14 @@ void AVehiclePawn::SetTelemetryEnabled(bool bEnabled)
 
 void AVehiclePawn::CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody)
 {
+	// Physics thread: no DrawDebug / AddOnScreenDebugMessage or other render-thread work here,
+	// only the axle simulation. Diagnostics: must fire every substep; if this never logs, the
+	// delegate is not firing.
+	if (!bLoggedFirstCustomPhysics)
+	{
+		bLoggedFirstCustomPhysics = true;
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] CustomPhysics running: first substep dt=%.4f"), DeltaTime);
+	}
 	if (!ChassisBody)
 	{
 		return;
@@ -287,20 +344,42 @@ void AVehiclePawn::UpdateSteering(float DeltaSeconds)
 
 void AVehiclePawn::UpdateDrivingInputs(float /*DeltaSeconds*/)
 {
+	// Arcade brake/reverse routing: a throttle request against the direction of travel acts as a
+	// service brake until the rover is slow enough, then becomes a reverse gear request (the
+	// gearbox shifts R <-> D around a standstill through DirectionShiftDelay). Without this, S
+	// only produces a weak engine brake while driving forward and the rover barely slows down.
+	float ThrottleCommand = ThrottleInput;
+	float BrakeCommand = BrakeInput;
+	if (bReverseAsBrake && Chassis && FMath::Abs(ThrottleCommand) > KINDA_SMALL_NUMBER)
+	{
+		const float ForwardSpeedCmS =
+			FVector::DotProduct(Chassis->GetPhysicsLinearVelocity(), Chassis->GetForwardVector());
+		const float StopSpeedCmS = ReverseEngageSpeedKmh / 0.036f; // km/h -> cm/s
+		const bool bRequestingReverse = ThrottleCommand < 0.f && ForwardSpeedCmS > StopSpeedCmS;
+		const bool bRequestingForward = ThrottleCommand > 0.f && ForwardSpeedCmS < -StopSpeedCmS;
+		if (bRequestingReverse || bRequestingForward)
+		{
+			BrakeCommand = FMath::Max(BrakeCommand, FMath::Abs(ThrottleCommand));
+			ThrottleCommand = 0.f; // no drive torque while braking against the motion
+		}
+	}
+
 	// Throttle goes through the powertrain (negative = reverse intent).
 	if (Powertrain)
 	{
-		Powertrain->SetThrottle(ThrottleInput);
+		Powertrain->SetThrottle(ThrottleCommand);
 	}
 
-	// Service brakes on every axle; handbrake axles additionally get the parking torque.
-	const float ServiceTorque = BrakeInput * ServiceBrakeTorqueNm;
+	// Service brakes on every axle; handbrake axles additionally get the parking torque and the
+	// powertrain-driven auto brake hold (R <-> D shift delay at a standstill) adds its clamp.
+	const float AutoHoldTorque = (Powertrain && Powertrain->IsAutoBrakeHoldActive()) ? AutoBrakeHoldTorqueNm : 0.f;
+	const float ServiceTorque = BrakeCommand * ServiceBrakeTorqueNm;
 	const float ParkingTorque = bHandbrakeActive ? HandbrakeTorqueNm : 0.f;
 	for (UVehicleAxleComponent* Axle : Axles)
 	{
 		if (Axle)
 		{
-			Axle->SetBrakeTorque(ServiceTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
+			Axle->SetBrakeTorque(ServiceTorque + AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
 		}
 	}
 }
@@ -443,8 +522,9 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 		CameraToggle->ValueType = EInputActionValueType::Boolean;
 	}
 
-	// Keyboard layout: W/S throttle (S negated), Space brake, LeftShift handbrake,
-	// A/D steering (A negated), L low range, K center diff lock, F3 debug telemetry, C camera.
+	// Keyboard layout: W/S throttle (S brakes while moving, reverse near a standstill),
+	// Space brake, LeftShift handbrake, A/D steering (A negated), L low range, K center diff
+	// lock, F3 debug telemetry, C camera.
 	auto MapKey = [this](const UInputAction* Action, const FKey& Key, const bool bNegate)
 	{
 		FEnhancedActionKeyMapping& Mapping = DefaultMappingContext->MapKey(Action, Key);
@@ -618,5 +698,20 @@ void AVehiclePawn::DrawPawnTelemetry() const
 								   Powertrain->bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open"));
 	}
 
+	if (Powertrain && Powertrain->IsAutoBrakeHoldActive())
+	{
+		Summary += TEXT("\nAUTO BRAKE HOLD");
+	}
+
 	DrawDebugString(World, GetActorLocation() + FVector(0.f, 0.f, 150.f), Summary, nullptr, FColor::Orange, 0.f, true);
+
+	// Center of mass visualization: world COM of the chassis body, its offset from the chassis
+	// origin and a small local axes cross (the lowered COM is what keeps the rover stable).
+	if (Chassis && Chassis->GetBodyInstance())
+	{
+		const FVector COMPosition = Chassis->GetBodyInstance()->GetCOMPosition();
+		DrawDebugSphere(World, COMPosition, 10.f, 12, FColor::Red, false, -1.f, 0, 1.5f);
+		DrawDebugLine(World, Chassis->GetComponentLocation(), COMPosition, FColor::Red, false, -1.f, 0, 1.f);
+		DrawDebugCoordinateSystem(World, COMPosition, Chassis->GetComponentRotation(), 30.f, false, -1.f, 0, 0.5f);
+	}
 }

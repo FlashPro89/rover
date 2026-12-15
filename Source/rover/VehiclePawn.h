@@ -54,6 +54,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis", meta = (Units = "cm"))
 	FVector CenterOfMassOffset = FVector(0.f, 0.f, -15.f);
 
+	/** Suspension force ceiling per wheel, in g of that wheel's chassis weight share. Caps
+	 * bump-stop launches on light vehicles (300 kg on default bump stops would exceed 1000 g). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis",
+			  meta = (ClampMin = "2", ClampMax = "20", UIMin = "2", UIMax = "10"))
+	float MaxSuspensionGForce = 4.f;
+
 	// ------------------------------------------------------------------
 	// Axles
 	// ------------------------------------------------------------------
@@ -101,6 +107,24 @@ public:
 			  meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
 	float HandbrakeTorqueNm = 5000.f;
 
+	/** True: a throttle request against the direction of travel acts as a service brake until the
+	 *  rover slows below ReverseEngageSpeedKmh, then the same key becomes a reverse gear request.
+	 *  Without it, S (negative throttle) only yields a weak engine brake while driving forward. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes")
+	bool bReverseAsBrake = true;
+
+	/** Speed below which an opposing throttle request stops braking and engages reverse, km/h.
+	 *  Keep it small ("almost stopped") so the rover brakes to a near-full stop, then reverses. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
+	float ReverseEngageSpeedKmh = 1.f;
+
+	/** Auto brake hold torque per wheel, N*m. The powertrain engages the hold during the R <-> D
+	 *  shift delay at a standstill with released throttle; any throttle touch releases it. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes",
+			  meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
+	float AutoBrakeHoldTorqueNm = 3000.f;
+
 	// ------------------------------------------------------------------
 	// Camera rig
 	// ------------------------------------------------------------------
@@ -130,7 +154,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputMappingContext> DefaultMappingContext = nullptr;
 
-	/** Axis1D: -1..1 (W/S; negative requests reverse). */
+	/** Axis1D: -1..1 (W/S; negative = brake while moving, reverse near a standstill). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputAction> ThrottleAction = nullptr;
 
@@ -215,7 +239,8 @@ protected:
 	// Custom physics sub-stepping
 	// ------------------------------------------------------------------
 
-	/** Bound to the chassis body via BodyInstance->AddCustomPhysics in BeginPlay. */
+	/** Registered on the chassis body in BeginPlay and re-registered every tick: a sleeping body
+	 *  ignores the callback and a recreated physics state drops the registration silently. */
 	FCalculateCustomPhysics OnCalculateCustomPhysics;
 
 	/** Physics thread callback: simulates every axle with the substep delta time. */
@@ -262,6 +287,10 @@ private:
 
 	/** Smoothed steering angle sent to the steerable axles, degrees. */
 	float CurrentSteerAngleDeg = 0.f;
+
+	// Diagnostics: one-shot flags for the physics pipeline health logs.
+	bool bLoggedFirstCustomPhysics = false;
+	bool bLoggedSleepWake = false;
 
 	// ------------------------------------------------------------------
 	// Enhanced Input handlers

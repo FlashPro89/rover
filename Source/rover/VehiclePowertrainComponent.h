@@ -42,6 +42,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Powertrain|Gearbox")
 	TObjectPtr<UVehicleTransmissionData> TransmissionConfig = nullptr;
 
+	/** R <-> D (reverse <-> first) direction shift delay, seconds. While it counts down around a
+	 *  standstill, releasing the throttle engages the auto brake hold until the next throttle touch. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Powertrain|Gearbox",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "3", Units = "s"))
+	float DirectionShiftDelay = 0.65f;
+
 	// ------------------------------------------------------------------
 	// Runtime state (read-only)
 	// ------------------------------------------------------------------
@@ -68,6 +74,15 @@ public:
 	/** Smoothed throttle 0..1 actually used by the torque computation. */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
 	float CurrentThrottle = 0.f;
+
+	/** True while the auto brake hold keeps the stopped rover in place with brake torque
+	 *  (engaged during the R <-> D shift delay with released throttle; released by gas). */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
+	bool bAutoBrakeHold = false;
+
+	/** Countdown of the pending R <-> D direction shift, seconds (0 = no shift pending). */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
+	float DirectionShiftTimer = 0.f;
 
 	// ------------------------------------------------------------------
 	// Setup
@@ -97,6 +112,12 @@ public:
 	float GetRPM() const
 	{
 		return CurrentRPM;
+	}
+
+	/** True while the auto brake hold clamps the stopped rover (the pawn applies its torque). */
+	bool IsAutoBrakeHoldActive() const
+	{
+		return bAutoBrakeHold;
 	}
 
 	void ToggleLowRange();

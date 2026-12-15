@@ -139,6 +139,18 @@ void UVehicleAxleComponent::SetBrakeTorque(float TorquePerWheelNm)
 // Queries
 // ---------------------------------------------------------------------------
 
+void UVehicleAxleComponent::SetMaxSuspensionForceN(float Newtons)
+{
+	if (LeftWheel)
+	{
+		LeftWheel->MaxSuspensionForceN = Newtons;
+	}
+	if (RightWheel)
+	{
+		RightWheel->MaxSuspensionForceN = Newtons;
+	}
+}
+
 float UVehicleAxleComponent::GetAverageAngularVelocity() const
 {
 	if (LeftWheel && RightWheel)
