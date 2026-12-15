@@ -36,5 +36,5 @@
 ## UE5 C++ Standards
 - Expose all tuning parameters to Blueprints via `UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|...")` with `ClampMin`/`UIMin` metadata.
 - Provide optional debug visualization (`DrawDebugLine`, `DrawDebugSphere`, `DrawDebugString`) controlled by a single `bShowDebugTelemetry` boolean.
-- Strictly follow the `.clang-format` file in the project root (Allman braces, 4-space tabs, left pointer alignment, 120 column limit, never sort includes).
-- After creating or modifying C++ files, run `clang-format -i Source/rover/*.h Source/rover/*.cpp` if `clang-format` is available in PATH.
+- Strictly follow the `.clang-format` file in the project root (Allman braces, 4-space tabs, left pointer alignment, 120 column limit). Do NOT attempt to run `clang-format` via terminal commands; formatting is handled manually in the IDE.
+

@@ -219,3 +219,56 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "30", Units = "deg"))
 	float CamberAtFullTravelDeg = 8.f;
 };
+
+/**
+ * Designer-facing CHASE CAMERA tuning for AVehiclePawn (3rd person orbit camera).
+ * All angles are in degrees, lengths in cm.
+ */
+UCLASS(BlueprintType)
+class ROVER_API UVehicleCameraData : public UDataAsset
+{
+	GENERATED_BODY()
+
+public:
+	// ------------------------------------------------------------------
+	// Chase camera boom
+	// ------------------------------------------------------------------
+
+	/** Spring arm length of the chase camera boom, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "50", UIMin = "100", UIMax = "2000", Units = "cm"))
+	float TargetArmLengthCm = 800.f;
+
+	// ------------------------------------------------------------------
+	// Orbit
+	// ------------------------------------------------------------------
+
+	/** Lower orbit pitch limit, deg (negative = the camera rises above the rover looking down). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "-89", ClampMax = "0", UIMin = "-89", UIMax = "0", Units = "deg"))
+	float MinPitchDeg = -70.f;
+
+	/** Upper orbit pitch limit, deg (positive = the camera drops below the horizon looking up). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "0", ClampMax = "89", UIMin = "0", UIMax = "89", Units = "deg"))
+	float MaxPitchDeg = 20.f;
+
+	/** Overall look sensitivity multiplier for mouse and gamepad, 1 = default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "0.01", UIMin = "0.1", UIMax = "3"))
+	float Sensitivity = 1.0f;
+
+	// ------------------------------------------------------------------
+	// Auto-return
+	// ------------------------------------------------------------------
+
+	/** Seconds without look input before the orbit starts returning to the default view. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "10"))
+	float ReturnDelaySec = 1.8f;
+
+	/** FMath::FInterpTo speed of the auto-return, 1/s. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
+			  meta = (ClampMin = "0.1", UIMin = "0.5", UIMax = "10"))
+	float ReturnInterpSpeed = 3.0f;
+};

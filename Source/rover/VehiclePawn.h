@@ -16,6 +16,7 @@ class UInputAction;
 class UEnhancedInputComponent;
 class UVehiclePowertrainComponent;
 class UVehicleAxleComponent;
+class UVehicleCameraData;
 
 /**
  * 8x8 offroad rover pawn.
@@ -23,11 +24,12 @@ class UVehicleAxleComponent;
  *  - Root: UStaticMeshComponent chassis with SimulatePhysics = true.
  *  - Custom physics sub-stepping: FCalculateCustomPhysics bound to BodyInstance->AddCustomPhysics;
  *    the callback simulates every axle (spring/damper, coupling, tire forces) with the substep delta.
- *  - Camera rig: 3rd person boom + wheel/suspension close-up camera, toggled by hotkey.
+ *  - Camera rig: 3rd person orbit boom (mouse / gamepad right stick, auto-return behind the
+ *    rover) + wheel/suspension close-up camera, toggled by hotkey. Tuning: UVehicleCameraData.
  *  - Axles added in a Blueprint are auto-discovered in BeginPlay, sorted front-to-back
  *    by local X, and the wheelbase is computed automatically (used for Ackermann).
  *  - Enhanced Input: Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle,
- *    DebugDrawToggle, CameraToggle.
+ *    DebugDrawToggle, CameraToggle, Look (mouse) and GamepadLook (right stick).
  */
 UCLASS()
 class ROVER_API AVehiclePawn : public APawn
@@ -147,6 +149,10 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "3"))
 	int32 WheelCameraAxleIndex = 0;
 
+/** Chase camera tuning asset. Unassigned pawns get a GC-safe transient default in BeginPlay. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Camera")
+	TObjectPtr<UVehicleCameraData> CameraConfig = nullptr;
+
 	// ------------------------------------------------------------------
 	// Enhanced Input (assign the assets in the Blueprint child; missing assets fall back to runtime defaults)
 	// ------------------------------------------------------------------
@@ -185,6 +191,16 @@ public:
 	/** Bool: pressed - toggle between the 3rd person and the wheel close-up camera. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputAction> CameraToggle = nullptr;
+
+/** Axis2D (raw mouse deltas): X = yaw delta, Y = pitch delta. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> LookAction = nullptr;
+
+	/** Axis2D (-1..1, gamepad right stick): X = yaw rate, Y = pitch rate. Kept separate from
+	 *  LookAction because stick input is a rate (scaled by DeltaTime) while mouse input is a
+	 *  per-frame delta. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> GamepadLookAction = nullptr;
 
 	// ------------------------------------------------------------------
 	// Input state (read-only)
@@ -272,6 +288,15 @@ private:
 	/** Toggle between the chase camera and the wheel close-up camera. */
 	void ToggleCameraView();
 
+	/** Resolve the camera tuning asset, creating a GC-safe transient default (Outer = this). */
+	UVehicleCameraData* ResolveCameraConfig();
+
+	/** Add look deltas (deg): free yaw, pitch clamped by the camera config limits. */
+	void AddCameraOrbitInput(float YawDeltaDeg, float PitchDeltaDeg);
+
+	/** Auto-return the orbit after an input pause and apply the final boom rotation. */
+	void UpdateCameraOrbit(float DeltaSeconds);
+
 	/** Register the mapping context on the local player when possessed. */
 	void ApplyDefaultMappingContext();
 
@@ -287,6 +312,17 @@ private:
 
 	/** Smoothed steering angle sent to the steerable axles, degrees. */
 	float CurrentSteerAngleDeg = 0.f;
+
+	/** Default boom rotation cached in BeginPlay (Blueprint-overridable base view). */
+	FRotator CameraBaseRotation = FRotator::ZeroRotator;
+
+	/** Orbit state around the base view, deg (free yaw, pitch clamped by UVehicleCameraData). */
+	float CameraOrbitYaw = 0.f;
+
+	float CameraOrbitPitch = 0.f;
+
+	/** Seconds since the last look input (mouse or right stick). */
+	float TimeSinceLastLookInput = 0.f;
 
 	// Diagnostics: one-shot flags for the physics pipeline health logs.
 	bool bLoggedFirstCustomPhysics = false;
@@ -308,4 +344,8 @@ private:
 	void OnDiffLockToggleStarted(const FInputActionValue& Value);
 	void OnDebugDrawToggleStarted(const FInputActionValue& Value);
 	void OnCameraToggleStarted(const FInputActionValue& Value);
+
+	void OnLookTriggered(const FInputActionValue& Value);
+
+	void OnGamepadLookTriggered(const FInputActionValue& Value);
 };

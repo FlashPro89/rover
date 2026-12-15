@@ -2,6 +2,7 @@
 
 #include "VehiclePawn.h"
 #include "VehicleAxleComponent.h"
+#include "VehicleConfigData.h"
 #include "VehiclePowertrainComponent.h"
 #include "VehicleWheelComponent.h"
 
@@ -24,6 +25,11 @@ namespace
 {
 // Steering request mapped from the raw input axis; steerable axles clamp to their own limits.
 constexpr float MaxSteerRequestDeg = 45.f;
+
+// Camera look scaling before the UVehicleCameraData::Sensitivity multiplier: mouse deltas are
+// per-frame pixel counts, the gamepad right stick is a -1..1 rate.
+constexpr float MouseLookDegPerPixel = 0.25f;
+constexpr float GamepadLookDegPerS = 120.f;
 } // namespace
 
 AVehiclePawn::AVehiclePawn()
@@ -92,6 +98,7 @@ void AVehiclePawn::BeginPlay()
 	// Axles: auto-discover, sort front-to-back by local X, compute the wheelbase.
 	ResolveAxles();
 	ComputeWheelBase();
+	ResolveCameraConfig();
 	SetupCameraRig();
 
 	// Suspension safety cap: per-wheel ceiling = that wheel's chassis weight share * MaxSuspensionGForce.
@@ -162,7 +169,7 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 		}
 	}
 
-	// Game thread pipeline: steering -> driving inputs -> contact sweeps -> powertrain.
+	// Game thread pipeline: steering -> driving inputs -> contact sweeps -> powertrain -> camera.
 	UpdateSteering(DeltaSeconds);
 	UpdateDrivingInputs(DeltaSeconds);
 	UpdateSuspensionSweeps();
@@ -170,6 +177,7 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 	{
 		Powertrain->UpdatePowertrain(DeltaSeconds);
 	}
+	UpdateCameraOrbit(DeltaSeconds);
 
 	DrawPawnTelemetry();
 }
@@ -412,6 +420,24 @@ void AVehiclePawn::SetupCameraRig()
 		WheelCamera->SetActive(false);
 	}
 
+	// Orbit boom: pawn-space rig driven by CameraOrbitYaw / CameraOrbitPitch in UpdateCameraOrbit.
+	// It follows the chassis pitch/yaw with the terrain but never inherits roll (level horizon);
+	// the arm length comes from the camera data asset.
+	if (CameraBoom)
+	{
+		const UVehicleCameraData* Config = ResolveCameraConfig();
+		CameraBoom->bUsePawnControlRotation = false;
+		CameraBoom->bInheritPitch = true;
+		CameraBoom->bInheritYaw = true;
+		CameraBoom->bInheritRoll = false;
+		if (Config)
+		{
+			CameraBoom->TargetArmLength = Config->TargetArmLengthCm;
+		}
+		// Cache the Blueprint-overridable base view; the orbit rotation is applied on top of it.
+		CameraBaseRotation = CameraBoom->GetRelativeRotation();
+	}
+
 	// Attach the close-up boom to the focus wheel (left wheel of the configured axle).
 	UVehicleAxleComponent* FocusAxle =
 		Axles.IsValidIndex(WheelCameraAxleIndex) ? Axles[WheelCameraAxleIndex].Get() : nullptr;
@@ -444,6 +470,67 @@ void AVehiclePawn::ToggleCameraView()
 		ChaseCamera->SetActive(!bActivateWheelView);
 	}
 	PC->SetViewTarget(this);
+
+	// Give the chase orbit a fresh input pause whenever the view is toggled.
+	TimeSinceLastLookInput = 0.f;
+}
+
+// ---------------------------------------------------------------------------
+// Camera orbit (3rd person)
+// ---------------------------------------------------------------------------
+
+UVehicleCameraData* AVehiclePawn::ResolveCameraConfig()
+{
+	if (!CameraConfig)
+	{
+		// GC-safe fallback: the transient asset lives in the pawn's Outer chain, so it survives
+		// exactly as long as the pawn and is collected with it.
+		CameraConfig = NewObject<UVehicleCameraData>(this);
+	}
+	return CameraConfig;
+}
+
+void AVehiclePawn::AddCameraOrbitInput(const float YawDeltaDeg, const float PitchDeltaDeg)
+{
+	// The orbit drives the chase camera only: skip look input while the wheel close-up is active
+	// so the chase view does not jump when toggled back.
+	if (!ChaseCamera || !ChaseCamera->IsActive())
+	{
+		return;
+	}
+
+	const UVehicleCameraData* Config = ResolveCameraConfig();
+	if (!Config || (FMath::IsNearlyZero(YawDeltaDeg) && FMath::IsNearlyZero(PitchDeltaDeg)))
+	{
+		return;
+	}
+
+	// Free yaw (wrapped to +/-180) and config-clamped pitch.
+	CameraOrbitYaw = FRotator::NormalizeAxis(CameraOrbitYaw + YawDeltaDeg);
+	CameraOrbitPitch = FMath::Clamp(CameraOrbitPitch + PitchDeltaDeg, Config->MinPitchDeg, Config->MaxPitchDeg);
+	TimeSinceLastLookInput = 0.f;
+}
+
+void AVehiclePawn::UpdateCameraOrbit(const float DeltaSeconds)
+{
+	const UVehicleCameraData* Config = ResolveCameraConfig();
+	const bool bChaseViewActive = ChaseCamera && ChaseCamera->IsActive();
+
+	// Auto-return: after a pause without look input the orbit eases back to the default view.
+	TimeSinceLastLookInput += DeltaSeconds;
+	if (bChaseViewActive && Config && TimeSinceLastLookInput >= Config->ReturnDelaySec)
+	{
+		CameraOrbitYaw = FMath::FInterpTo(CameraOrbitYaw, 0.f, DeltaSeconds, Config->ReturnInterpSpeed);
+		CameraOrbitPitch = FMath::FInterpTo(CameraOrbitPitch, 0.f, DeltaSeconds, Config->ReturnInterpSpeed);
+	}
+
+	if (CameraBoom)
+	{
+		// Quaternion composition instead of FRotator addition: no gimbal lock and no parasitic
+		// roll when the orbit is combined with the pitched base view.
+		const FQuat FinalQuat = CameraBaseRotation.Quaternion() * FRotator(CameraOrbitPitch, CameraOrbitYaw, 0.f).Quaternion();
+		CameraBoom->SetRelativeRotation(FinalQuat);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -452,8 +539,19 @@ void AVehiclePawn::ToggleCameraView()
 
 void AVehiclePawn::ApplyDefaultMappingContext()
 {
-	const APlayerController* PC = Cast<APlayerController>(Controller);
-	if (!DefaultMappingContext || !PC)
+	APlayerController* PC = Cast<APlayerController>(Controller);
+	if (!PC)
+	{
+		return;
+	}
+
+	// Game-only input with a hidden cursor: required for smooth mouse look (deltas keep flowing
+	// when the cursor reaches the viewport edge).
+	FInputModeGameOnly InputMode;
+	PC->SetInputMode(InputMode);
+	PC->bShowMouseCursor = false;
+
+	if (!DefaultMappingContext)
 	{
 		return;
 	}
@@ -471,7 +569,7 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 {
 	// All assets assigned in the Blueprint child? Nothing to build.
 	if (DefaultMappingContext && ThrottleAction && BrakeAction && SteeringAction && HandbrakeAction && LowRangeToggle &&
-		DiffLockToggle && DebugDrawToggle && CameraToggle)
+		DiffLockToggle && DebugDrawToggle && CameraToggle && LookAction && GamepadLookAction)
 	{
 		return;
 	}
@@ -521,13 +619,31 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 		CameraToggle = NewObject<UInputAction>(this, TEXT("RuntimeCameraAction"), RF_Transient);
 		CameraToggle->ValueType = EInputActionValueType::Boolean;
 	}
+	if (!LookAction)
+	{
+		LookAction = NewObject<UInputAction>(this, TEXT("RuntimeLookAction"), RF_Transient);
+		LookAction->ValueType = EInputActionValueType::Axis2D;
+	}
+	if (!GamepadLookAction)
+	{
+		GamepadLookAction = NewObject<UInputAction>(this, TEXT("RuntimeGamepadLookAction"), RF_Transient);
+		GamepadLookAction->ValueType = EInputActionValueType::Axis2D;
+	}
 
 	// Keyboard layout: W/S throttle (S brakes while moving, reverse near a standstill),
 	// Space brake, LeftShift handbrake, A/D steering (A negated), L low range, K center diff
-	// lock, F3 debug telemetry, C camera.
-	auto MapKey = [this](const UInputAction* Action, const FKey& Key, const bool bNegate)
+	// lock, F3 debug telemetry, C camera, mouse look.
+	// Gamepad layout (racing conventions): RT throttle, LT brake/reverse, left stick steering,
+	// right stick camera orbit, R3 camera toggle, A handbrake, D-pad left/right transfer case
+	// toggles, View/Back debug telemetry.
+	auto MapKey = [this](const UInputAction* Action, const FKey& Key, const bool bNegate, const bool bDeadZone = false)
 	{
 		FEnhancedActionKeyMapping& Mapping = DefaultMappingContext->MapKey(Action, Key);
+		if (bDeadZone)
+		{
+			// Default 0.2 axial dead zone so stick drift does not steer or look by itself.
+			Mapping.Modifiers.Add(NewObject<UInputModifierDeadZone>(this));
+		}
 		if (bNegate)
 		{
 			Mapping.Modifiers.Add(NewObject<UInputModifierNegate>(this));
@@ -544,6 +660,22 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 	MapKey(DiffLockToggle, EKeys::K, false);
 	MapKey(DebugDrawToggle, EKeys::F3, false);
 	MapKey(CameraToggle, EKeys::C, false);
+
+	// Mouse look: raw per-frame deltas into the orbit camera.
+	MapKey(LookAction, EKeys::MouseX, false);
+	MapKey(LookAction, EKeys::MouseY, false);
+
+	// Gamepad driving: analog axes get a dead zone.
+	MapKey(ThrottleAction, EKeys::Gamepad_RightTriggerAxis, false, true);
+	MapKey(ThrottleAction, EKeys::Gamepad_LeftTriggerAxis, true, true);
+	MapKey(SteeringAction, EKeys::Gamepad_LeftX, false, true);
+	MapKey(GamepadLookAction, EKeys::Gamepad_RightX, false, true);
+	MapKey(GamepadLookAction, EKeys::Gamepad_RightY, false, true);
+	MapKey(HandbrakeAction, EKeys::Gamepad_FaceButton_Bottom, false);
+	MapKey(LowRangeToggle, EKeys::Gamepad_DPad_Left, false);
+	MapKey(DiffLockToggle, EKeys::Gamepad_DPad_Right, false);
+	MapKey(DebugDrawToggle, EKeys::Gamepad_Special_Left, false);
+	MapKey(CameraToggle, EKeys::Gamepad_RightThumbstick, false);
 }
 
 void AVehiclePawn::BindInputActions(UEnhancedInputComponent* Input)
@@ -590,6 +722,15 @@ void AVehiclePawn::BindInputActions(UEnhancedInputComponent* Input)
 	if (CameraToggle)
 	{
 		Input->BindAction(CameraToggle, ETriggerEvent::Started, this, &AVehiclePawn::OnCameraToggleStarted);
+	}
+	// Camera orbit: mouse deltas and the gamepad right stick feed the same orbit state.
+	if (LookAction)
+	{
+		Input->BindAction(LookAction, ETriggerEvent::Triggered, this, &AVehiclePawn::OnLookTriggered);
+	}
+	if (GamepadLookAction)
+	{
+		Input->BindAction(GamepadLookAction, ETriggerEvent::Triggered, this, &AVehiclePawn::OnGamepadLookTriggered);
 	}
 }
 
@@ -661,6 +802,28 @@ void AVehiclePawn::OnDebugDrawToggleStarted(const FInputActionValue& /*Value*/)
 void AVehiclePawn::OnCameraToggleStarted(const FInputActionValue& /*Value*/)
 {
 	ToggleCameraView();
+}
+
+void AVehiclePawn::OnLookTriggered(const FInputActionValue& Value)
+{
+	// Mouse deltas are per-frame pixel counts: no DeltaTime scaling. Mouse Y is negative when
+	// the mouse moves up (UE axis convention), hence the negation for "up = look up".
+	const FVector2D Look = Value.Get<FVector2D>();
+	const UVehicleCameraData* Config = ResolveCameraConfig();
+	const float Scale = MouseLookDegPerPixel * (Config ? Config->Sensitivity : 1.f);
+	AddCameraOrbitInput(Look.X * Scale, -Look.Y * Scale);
+}
+
+void AVehiclePawn::OnGamepadLookTriggered(const FInputActionValue& Value)
+{
+	// The right stick is a rate (-1..1), so it is scaled by DeltaTime. Right Y is positive when
+	// the stick is pushed up (UE gamepad convention, the opposite of the mouse Y sign).
+	const FVector2D Look = Value.Get<FVector2D>();
+	const UVehicleCameraData* Config = ResolveCameraConfig();
+	const UWorld* World = GetWorld();
+	const float Rate = GamepadLookDegPerS * (Config ? Config->Sensitivity : 1.f);
+	const float Scale = Rate * (World ? World->GetDeltaSeconds() : 0.f);
+	AddCameraOrbitInput(Look.X * Scale, Look.Y * Scale);
 }
 
 // ---------------------------------------------------------------------------
