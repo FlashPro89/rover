@@ -5,6 +5,7 @@ DerivedDataCache/
 Intermediate/
 Saved/
 LocalDocs/
+LocalContent/
 
 # Compiled binaries and debug symbols
 *.dll

@@ -8,7 +8,9 @@
 - NEVER create, modify, or delete files inside `Content/`, `Config/`, `Binaries/`, `Intermediate/`, `Saved/`, or `.uproject`. Operate EXCLUSIVELY inside `Source/`.
 - NEVER read or search inside the Unreal Engine installation directory (`Engine/Source`). Rely on your built-in UE5 API knowledge.
 - Keep headers clean and modular. Do not write monolithic classes.
-
+- Before scanning multiple C++ source files to understand the architecture, check the markdown documentation inside `AIDocs/` first for up-to-date class hierarchies, frame pipelines, and tuning parameters.
+- Blender CLI executable is located at `D:\blender\blender.exe` (use `D:\blender\blender.exe --background --python <script.py>` for procedural mesh generation).
+- Unreal Engine 5.9 `Build.bat` is located at `C:\Users\Flash\Epic Games\UE_5.9\Engine\Build\BatchFiles\Build.bat`. To compile the project, run directly without searching: `& "C:\Users\Flash\Epic Games\UE_5.9\Engine\Build\BatchFiles\Build.bat" roverEditor Win64 Development -Project="C:\projects\rover\rover\rover.uproject" -WaitMutex -FromMsBuild`
 ## Vehicle Architecture (Modular N-Axle 8x8 Vehicle)
 1. `AVehiclePawn` (inherits `APawn`):
    - Root `UStaticMeshComponent` chassis with physics simulation enabled (`SimulatePhysics = true`).

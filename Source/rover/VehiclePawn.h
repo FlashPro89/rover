@@ -259,7 +259,9 @@ protected:
 	 *  ignores the callback and a recreated physics state drops the registration silently. */
 	FCalculateCustomPhysics OnCalculateCustomPhysics;
 
-	/** Physics thread callback: simulates every axle with the substep delta time. */
+	/** Physics thread callback: simulates every axle with the substep delta time, clamped into
+	 *  the numerically safe window (~4 ms .. ~33 ms). A pathological frame (pause / Alt+Tab,
+	 *  dt > 0.1 s or ~zero) zeroes the wheel damper velocity for that frame. */
 	void CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody);
 
 private:
@@ -294,7 +296,7 @@ private:
 	/** Add look deltas (deg): free yaw, pitch clamped by the camera config limits. */
 	void AddCameraOrbitInput(float YawDeltaDeg, float PitchDeltaDeg);
 
-	/** Auto-return the orbit after an input pause and apply the final boom rotation. */
+	/** Auto-return the orbit after an input pause and apply the world-space boom rotation. */
 	void UpdateCameraOrbit(float DeltaSeconds);
 
 	/** Register the mapping context on the local player when possessed. */
@@ -313,7 +315,8 @@ private:
 	/** Smoothed steering angle sent to the steerable axles, degrees. */
 	float CurrentSteerAngleDeg = 0.f;
 
-	/** Default boom rotation cached in BeginPlay (Blueprint-overridable base view). */
+	/** Default boom view cached in BeginPlay (Blueprint-overridable). Its pitch/yaw fold into
+	 *  the world-space boom rotation in UpdateCameraOrbit; the base roll is ignored (roll 0). */
 	FRotator CameraBaseRotation = FRotator::ZeroRotator;
 
 	/** Orbit state around the base view, deg (free yaw, pitch clamped by UVehicleCameraData). */

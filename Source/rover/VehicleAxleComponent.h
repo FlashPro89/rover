@@ -6,7 +6,9 @@
 #include "Components/SceneComponent.h"
 #include "VehicleAxleComponent.generated.h"
 
+class UStaticMesh;
 class UVehicleWheelComponent;
+class UVehicleWheelData;
 struct FBodyInstance;
 struct FPropertyChangedEvent;
 
@@ -40,6 +42,18 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Axle")
 	TObjectPtr<UVehicleWheelComponent> RightWheel = nullptr;
+
+	// ------------------------------------------------------------------
+	// Shared wheel configuration (symmetric: pushed to BOTH wheels in BeginPlay)
+	// ------------------------------------------------------------------
+
+	/** Wheel / tire / suspension tuning asset for BOTH wheels of this axle (null = shared safe defaults). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle")
+	TObjectPtr<UVehicleWheelData> WheelData = nullptr;
+
+	/** Visual tire mesh for BOTH wheels of this axle (null = keep the wheel's Blueprint tire assignment). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle")
+	TObjectPtr<UStaticMesh> TireMeshOverride = nullptr;
 
 	// ------------------------------------------------------------------
 	// Geometry
@@ -118,8 +132,14 @@ public:
 	/** Brake torque command for this frame, N*m per wheel. */
 	void SetBrakeTorque(float TorquePerWheelNm);
 
-	/** Safety cap for the spring / bump-stop force of both wheels, Newtons (0 = uncapped). */
+	/** Tuned safety cap for the spring / bump-stop force of both wheels, Newtons (0 = uncapped).
+	 *  SimulateAxle combines it with the hard numerical ceiling (HardVerticalForceCapN). */
 	void SetMaxSuspensionForceN(float Newtons);
+
+	/** Alt+Tab / hitch recovery: zero the damper velocity of both wheels for the current frame
+	 *  (previous compression := current compression). Physics thread only, called by
+	 *  AVehiclePawn::CustomPhysics when the incoming substep delta is pathological. */
+	void ResetDamperState();
 
 	/** Average spin of both wheels, rad/s (the powertrain derives its RPM from this). */
 	float GetAverageAngularVelocity() const;
@@ -147,7 +167,11 @@ public:
 	/** Game thread: run the suspension sweep for both wheels. */
 	void UpdateSuspensionSweeps();
 
-	/** Physics substep: wheels (spring/damper/tire) + AxleDependency coupling + diff-lock coupling. */
+	/** Physics substep: wheels (spring/damper/tire) + AxleDependency coupling + diff-lock coupling.
+	 *  The substep dt is clamped into the numerically safe window (~4 ms .. ~33 ms) before any
+	 *  compression-velocity / damper / force math; a pathological frame (pause / Alt+Tab,
+	 *  dt > 0.1 s or ~zero) zeroes the damper velocity for that frame. Also enforces the hard
+	 *  per-wheel vertical-force ceiling (3.5 g of the chassis weight share). */
 	void SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody);
 
 protected:
@@ -161,7 +185,27 @@ private:
 	/** Place the wheel hardpoints at +/- TrackWidthCm/2 (spawn, BeginPlay and track edits). */
 	void PlaceWheels();
 
+	/** Push WheelData / TireMeshOverride into both wheels (runtime BeginPlay only, never in editor hooks). */
+	void ApplySharedWheelConfiguration();
+
 	bool bDrawTelemetry = false;
+
+	/** Tuned spring / bump-stop ceiling pushed by AVehiclePawn::BeginPlay, Newtons per wheel
+	 *  (0 = uncapped). Combined with HardVerticalForceCapN in SimulateAxle. */
+	float TunedMaxSuspensionForceN = 0.f;
+
+	/** Hard numerical-stability ceiling on ONE wheel's total vertical force (spring + damper +
+	 *  bump stop), Newtons: 3.5 g of the chassis weight share (= 3.5 * ChassisMassKg * 980 /
+	 *  TotalWheels in native kg*cm/s^2). Never tunable, keeps extreme impacts numerically
+	 *  stable. Computed in BeginPlay (ComputeHardForceCap). */
+	float HardVerticalForceCapN = 0.f;
+
+	/** Compute the hard per-wheel vertical-force ceiling from AVehiclePawn::ChassisMassKg and
+	 *  the total wheel count (BeginPlay, game thread). */
+	void ComputeHardForceCap();
+
+	/** Effective per-wheel vertical-force ceiling: min(tuned cap, hard numerical cap). */
+	float ComputeEffectiveSuspensionCapN() const;
 
 	/** AxleDependency force transfer (anti-roll bar / solid beam) between the two wheels. */
 	void ApplyCouplingForces(FBodyInstance* ChassisBody);

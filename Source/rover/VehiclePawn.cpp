@@ -10,6 +10,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/LocalPlayer.h"
+#include "Engine/Scene.h"
 #include "Engine/World.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
@@ -30,6 +31,19 @@ constexpr float MaxSteerRequestDeg = 45.f;
 // per-frame pixel counts, the gamepad right stick is a -1..1 rate.
 constexpr float MouseLookDegPerPixel = 0.25f;
 constexpr float GamepadLookDegPerS = 120.f;
+
+// Debug geometry depth priority: SDPG_Foreground renders with the depth test disabled, so the
+// COM markers and telemetry stay visible through the chassis and terrain.
+constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
+
+// Alt+Tab / pause guard window for the custom physics substep: the spring-damper integration
+// stays numerically stable only within ~4 ms .. ~33 ms deltas. Every substep delta is clamped
+// into this window BEFORE any compression-velocity / damper / force math; frames beyond 0.1 s
+// (pause, window focus loss, debugger break) or ~zero additionally zero the wheel damper
+// velocity for that frame (previous compression := current compression).
+constexpr float MinSafeSubstepDeltaTime = 1.0f / 240.0f;
+constexpr float MaxSafeSubstepDeltaTime = 1.0f / 30.0f;
+constexpr float PathologicalSubstepDeltaTime = 0.1f;
 } // namespace
 
 AVehiclePawn::AVehiclePawn()
@@ -246,12 +260,27 @@ void AVehiclePawn::CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody)
 	{
 		return;
 	}
-	// Every axle runs its wheels (spring/damper/tire) + coupling + diff lock with the substep dt.
+
+	// Alt+Tab / pause guard: a frame after window focus loss (or a debugger break) arrives with a
+	// huge substep delta that would explode the spring-damper integration. Clamp the delta into
+	// the safe window BEFORE any compression-velocity / damper / force math, and on a pathological
+	// frame (dt > 0.1 s or ~zero) zero the damper velocity for that frame: previous compression
+	// := current compression, so no phantom impulse is injected. SimulateAxle repeats the guard
+	// as defense in depth.
+	const bool bPathologicalSubstep =
+		DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
+	const float SafeDt = FMath::Clamp(DeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
+
+	// Every axle runs its wheels (spring/damper/tire) + coupling + diff lock with the safe dt.
 	for (UVehicleAxleComponent* Axle : Axles)
 	{
 		if (Axle)
 		{
-			Axle->SimulateAxle(DeltaTime, ChassisBody);
+			if (bPathologicalSubstep)
+			{
+				Axle->ResetDamperState();
+			}
+			Axle->SimulateAxle(SafeDt, ChassisBody);
 		}
 	}
 }
@@ -420,21 +449,21 @@ void AVehiclePawn::SetupCameraRig()
 		WheelCamera->SetActive(false);
 	}
 
-	// Orbit boom: pawn-space rig driven by CameraOrbitYaw / CameraOrbitPitch in UpdateCameraOrbit.
-	// It follows the chassis pitch/yaw with the terrain but never inherits roll (level horizon);
-	// the arm length comes from the camera data asset.
+	// Orbit boom: world-space rotation driven by CameraOrbitYaw / CameraOrbitPitch in
+	// UpdateCameraOrbit - the orbit yaw turns around the WORLD vertical axis and roll is forced
+	// to 0 (level horizon). bInheritPitch/Yaw/Roll are NOT used: they only take effect when
+	// bUsePawnControlRotation is true, which stays false. The arm length comes from the camera
+	// data asset.
 	if (CameraBoom)
 	{
 		const UVehicleCameraData* Config = ResolveCameraConfig();
 		CameraBoom->bUsePawnControlRotation = false;
-		CameraBoom->bInheritPitch = true;
-		CameraBoom->bInheritYaw = true;
-		CameraBoom->bInheritRoll = false;
 		if (Config)
 		{
 			CameraBoom->TargetArmLength = Config->TargetArmLengthCm;
 		}
-		// Cache the Blueprint-overridable base view; the orbit rotation is applied on top of it.
+		// Cache the Blueprint-overridable base view. Its pitch/yaw fold into the world-space
+		// boom rotation; the base roll is intentionally ignored (the horizon always stays level).
 		CameraBaseRotation = CameraBoom->GetRelativeRotation();
 	}
 
@@ -526,10 +555,18 @@ void AVehiclePawn::UpdateCameraOrbit(const float DeltaSeconds)
 
 	if (CameraBoom)
 	{
-		// Quaternion composition instead of FRotator addition: no gimbal lock and no parasitic
-		// roll when the orbit is combined with the pitched base view.
-		const FQuat FinalQuat = CameraBaseRotation.Quaternion() * FRotator(CameraOrbitPitch, CameraOrbitYaw, 0.f).Quaternion();
-		CameraBoom->SetRelativeRotation(FinalQuat);
+		// World-space boom orientation built as FRotator(Pitch, Yaw, 0): with Roll = 0 the outer
+		// yaw rotation turns around the WORLD vertical axis (horizontal orbit circle at constant
+		// boom elevation). This replaces the old quaternion composition Base * Orbit, which
+		// tilted the orbit axis by the -15 deg base pitch (the camera swung on a cone) and rolled
+		// the horizon in the side views. Chassis pitch/yaw fold in for the terrain feel; chassis
+		// roll is discarded so the horizon always stays level.
+		const FRotator ChassisRot = Chassis ? Chassis->GetComponentRotation() : FRotator::ZeroRotator;
+		const FRotator DesiredWorldRot(
+			ChassisRot.Pitch + CameraBaseRotation.Pitch + CameraOrbitPitch,
+			ChassisRot.Yaw + CameraBaseRotation.Yaw + CameraOrbitYaw,
+			0.f);
+		CameraBoom->SetWorldRotation(DesiredWorldRot);
 	}
 }
 
@@ -873,8 +910,10 @@ void AVehiclePawn::DrawPawnTelemetry() const
 	if (Chassis && Chassis->GetBodyInstance())
 	{
 		const FVector COMPosition = Chassis->GetBodyInstance()->GetCOMPosition();
-		DrawDebugSphere(World, COMPosition, 10.f, 12, FColor::Red, false, -1.f, 0, 1.5f);
-		DrawDebugLine(World, Chassis->GetComponentLocation(), COMPosition, FColor::Red, false, -1.f, 0, 1.f);
-		DrawDebugCoordinateSystem(World, COMPosition, Chassis->GetComponentRotation(), 30.f, false, -1.f, 0, 0.5f);
+		DrawDebugSphere(World, COMPosition, 10.f, 12, FColor::Red, false, -1.f, DebugDrawDepthPriority, 1.5f);
+		DrawDebugLine(World, Chassis->GetComponentLocation(), COMPosition, FColor::Red, false, -1.f,
+					  DebugDrawDepthPriority, 1.f);
+		DrawDebugCoordinateSystem(World, COMPosition, Chassis->GetComponentRotation(), 30.f, false, -1.f,
+								  DebugDrawDepthPriority, 0.5f);
 	}
 }

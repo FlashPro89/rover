@@ -48,7 +48,10 @@ AVehiclePawn::Tick (game thread) - строго в этом порядке:
    v
 Физический субстеп (physics thread, N субстепов на кадр)
    BodyInstance->AddCustomPhysics -> AVehiclePawn::CustomPhysics(dt, ChassisBody)
-   -> Axle->SimulateAxle(dt):
+   dt-защита (Alt+Tab/пауза): SafeDt = clamp(dt, 1/240, 1/30); dt > 0.1 c или ~0 ->
+      Axle->ResetDamperState (скорость сжатия = 0 на кадр — демпфер без фантомного импульса)
+   -> Axle->SimulateAxle(SafeDt) — та же dt-защита продублирована + жесткий потолок
+      вертикальной силы колеса (3.5 g доли массы шасси, min с MaxSuspensionForceN):
       1. Wheel::SimulateSuspension - длина подвески пересчитывается от ТЕКУЩЕГО трансформа
          шасси к кэш-точке контакта -> F = k*compression + c*velocity + bumpstop ->
          AddForceAtPosition (N x 100); продольные: drive - brake - rolling resistance ->
@@ -116,6 +119,11 @@ RPM выводится из средней угловой скорости ве�
 
 Пара колёс создаётся как subobject'и и ставятся на ±`TrackWidthCm`/2 (**лево = −Y**;
 перестановка на BeginPlay и в `PostEditChangeProperty`).
+В `BeginPlay` (**до** `Super::BeginPlay()`) ось раздаёт обоим колёсам единую симметричную
+конфигурацию: `WheelData` + `TireMeshOverride` → `Wheel::SetAxleConfiguration()`.
+Править колесо напрямую нельзя: его `WheelConfig`/`TireMeshOverride` — read-only
+(`VisibleAnywhere`, `Transient`), источник истины — ось. Свойства колёс **не мутируются**
+в `PostEditChangeProperty`/`OnRegister` (иначе `ensure` из панели Details).
 Функции: Ackermann-раздача углов (`AckermannFactor`, геометрия от TrackWidth + WheelBase),
 связь подвески `AxleDependency` (0 — независимая, 0.1–0.4 — антироллбар,
 0.8–1.0 — жёсткий балочный мост), `AntiRollBarStiffnessNPerCm`,
@@ -125,6 +133,8 @@ RPM выводится из средней угловой скорости ве�
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|
 | Позиция компонента по X | — | Задаёт колёсную базу (WheelBase считается между рулевыми осями) |
+| `WheelData` (`UVehicleWheelData`) | null → shared defaults | Единый ассет тюнинга для **обоих** колёс оси (push в BeginPlay); null = оба колеса на общих transient-дефолтах |
+| `TireMeshOverride` | null | Единый визуальный меш шины для обоих колёс (**без него колёса невидимы**) |
 | `TrackWidthCm` | 160 | Колея, колёса переставляются автоматически |
 | `MaxSteerAngleDeg` | **0** | 0 = ось не рулевая! Для передних осей задать 30–45 |
 | `AckermannFactor` | 0.6 | 0 = параллельно, 1 = чистый Ackermann |
@@ -144,12 +154,20 @@ RPM выводится из средней угловой скорости ве�
 избыток остаётся как пробуксовка/блокировка).
 Визуал: `TireMesh` (NoCollision) на дуге качания `SwingArmLengthCm` + camber при сжатии.
 
+Защита от «взрыва» физики (Alt+Tab/пауза): dt субстепа зажимается в окно **1/240..1/30 c**
+(`SafeDt`); кадр с `dt > 0.1 c` или ~0 обнуляет скорость сжатия (`ResetDamperDelta` —
+previous := current compression + one-shot freeze демпфера на один субстеп). Плюс жесткий
+потолок вертикальной силы **одного колеса** (пружина + демпфер + бамп-стоп): 3.5 g доли
+массы шасси = `3.5 * ChassisMassKg * 980 / TotalWheels` (нативные кг·см/с²; кэш
+`Axle::HardVerticalForceCapN`, считается в `ComputeHardForceCap` на BeginPlay) — применяется
+в `SimulateAxle` как `min` с настраиваемым `MaxSuspensionForceN`.
+
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|
-| `WheelConfig` (`UVehicleWheelData`) | null | Один ассет можно расшарить на все 8 колёс |
+| `WheelConfig` (`UVehicleWheelData`) | null | **Read-only, `Transient`** — приходит с оси (`Axle::WheelData`, push в BeginPlay); null → общие transient-дефолты |
 | `SweepChannel` | **ECC_Visibility** | Земля должна блокировать этот канал |
 | `bSweepComplex` | true | Per-poly свип |
-| `TireMeshOverride` | null | **Без него колёса невидимы** — меш компонента пустой |
+| `TireMeshOverride` | null | **Read-only** — меш шины задаётся на оси (`Axle::TireMeshOverride`), применяется в `SetAxleConfiguration` |
 
 `UVehicleWheelData` (подвеска / свип / шина / визуал):
 
@@ -191,7 +209,9 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
    `SpringRateNPerCm` (400–1000) или поднимать массу.
 4. **Свип по каналу Visibility**: тестовая земля обязана блокировать Visibility, иначе все
    колёса в full droop (`bIsGrounded = false`), тяги нет — машина лежит на коллизии шасси.
-5. **Колёса невидимы**, пока не назначен `TireMeshOverride` (или меш прямо в `TireMesh`).
+5. **Колёса невидимы**, пока на **оси** не назначен `TireMeshOverride` (или меш прямо в
+   `TireMesh`). По отдельности колесо не настраивается: `WheelConfig`/`TireMeshOverride`
+   read-only — ось перезаписывает их в `BeginPlay`, так что пара L/R всегда симметрична.
 6. **Задний ход включается только на месте** (WheelRPM < 60): S на ходу = торможение
    двигателем, не реверс.
 7. Инпут-ассеты можно не создавать: при пустых ссылках строится runtime-контекст
@@ -210,5 +230,11 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
   compression % / load N / omega / mu.
+
+Вся debug-геометрия (линии, сферы, оси координат) рисуется с
+`DepthPriority = SDPG_Foreground` — **depth-тест отключен**, телеметрия видна сквозь кузов,
+рельеф и препятствия. Wheel дополнительно визуализирует свep подвески: серая ось полного
+хода (хардпоинт → rest length) и форма свера (сфера для Sphere, две сферические «кепки» +
+соединительная линия для Capsule) в текущей позиции колеса.
 
 Снапшот состояния колеса для HUD/BP: `Wheel->GetTelemetry()` → `FVehicleWheelTelemetry`.

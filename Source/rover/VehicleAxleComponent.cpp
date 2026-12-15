@@ -1,9 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "VehicleAxleComponent.h"
+#include "VehiclePawn.h"
 #include "VehicleWheelComponent.h"
 
 #include "DrawDebugHelpers.h"
+#include "Engine/Scene.h"
 #include "Engine/World.h"
 #include "PhysicsEngine/BodyInstance.h"
 
@@ -12,6 +14,20 @@ namespace
 constexpr float NewtonsToNative = 100.0f; // 1 N = 100 kg*cm/s^2
 // Rate at which a locked differential blends the two wheel spins together.
 constexpr float DiffLockCouplingRate = 25.0f;
+// Alt+Tab / hitch guard window for the substep delta: the spring-damper integration stays
+// numerically stable only within ~4 ms .. ~33 ms. Wider deltas are clamped into the window;
+// frames beyond 0.1 s (pause, window focus loss) or ~zero additionally zero the damper velocity.
+constexpr float MinSafeSubstepDeltaTime = 1.0f / 240.0f;
+constexpr float MaxSafeSubstepDeltaTime = 1.0f / 30.0f;
+constexpr float PathologicalSubstepDeltaTime = 0.1f;
+// Hard vertical-force ceiling per wheel: MaxWheelVerticalGForce g of the chassis weight share
+// (GravityCmPerS2 = 980 cm/s^2 in UE units). Numerical-stability net for extreme impacts,
+// independent of the Blueprint-tunable MaxSuspensionGForce.
+constexpr float MaxWheelVerticalGForce = 3.5f;
+constexpr float GravityCmPerS2 = 980.0f;
+// Debug geometry depth priority: SDPG_Foreground renders with the depth test disabled, so the
+// axle telemetry line stays visible through the chassis and terrain.
+constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 } // namespace
 
 UVehicleAxleComponent::UVehicleAxleComponent()
@@ -27,8 +43,52 @@ UVehicleAxleComponent::UVehicleAxleComponent()
 
 void UVehicleAxleComponent::BeginPlay()
 {
+	// Symmetric wheel configuration BEFORE Super::BeginPlay(): both wheels must already share
+	// the same tuning asset / tire mesh before any engine or physics bootstrap touches them.
+	ApplySharedWheelConfiguration();
 	Super::BeginPlay();
 	PlaceWheels();
+	ComputeHardForceCap();
+}
+
+// ---------------------------------------------------------------------------
+// Hard vertical-force ceiling (numerical stability)
+// ---------------------------------------------------------------------------
+
+void UVehicleAxleComponent::ComputeHardForceCap()
+{
+	HardVerticalForceCapN = 0.f;
+	const AVehiclePawn* OwnerPawn = Cast<AVehiclePawn>(GetOwner());
+	if (!OwnerPawn)
+	{
+		return; // no pawn owner: the tuned cap from SetMaxSuspensionForceN stays in charge
+	}
+	// 3.5 g of the chassis weight share per wheel in native force units (kg*cm/s^2):
+	// 3.5 * ChassisMassKg * 980 / TotalWheels, cached in Newtons (/ NewtonsToNative).
+	TArray<UVehicleAxleComponent*> AllAxles;
+	OwnerPawn->GetComponents<UVehicleAxleComponent>(AllAxles);
+	const int32 TotalWheels = FMath::Max(AllAxles.Num() * 2, 1);
+	HardVerticalForceCapN = MaxWheelVerticalGForce * OwnerPawn->ChassisMassKg * GravityCmPerS2 /
+							static_cast<float>(TotalWheels) / NewtonsToNative;
+}
+
+// ---------------------------------------------------------------------------
+// Shared wheel configuration
+// ---------------------------------------------------------------------------
+
+void UVehicleAxleComponent::ApplySharedWheelConfiguration()
+{
+	// Both wheels receive the SAME pointers, so the pair stays perfectly symmetric.
+	// Runtime only (BeginPlay): mutating the subobject properties inside PostEditChangeProperty
+	// or OnRegister would trip ensure() / dirty the package straight from the Details panel.
+	if (LeftWheel)
+	{
+		LeftWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+	}
 }
 
 #if WITH_EDITOR
@@ -141,13 +201,23 @@ void UVehicleAxleComponent::SetBrakeTorque(float TorquePerWheelNm)
 
 void UVehicleAxleComponent::SetMaxSuspensionForceN(float Newtons)
 {
+	// Stored, not pushed: SimulateAxle derives the effective per-wheel ceiling (tuned cap vs the
+	// hard numerical cap) every substep before the wheel forces are applied.
+	TunedMaxSuspensionForceN = Newtons;
+}
+
+void UVehicleAxleComponent::ResetDamperState()
+{
+	// Previous compression := current compression on both wheels: the next suspension substep
+	// computes zero damper velocity, so a frame after a pause / Alt+Tab cannot inject a phantom
+	// impulse. Physics thread only (AVehiclePawn::CustomPhysics / SimulateAxle).
 	if (LeftWheel)
 	{
-		LeftWheel->MaxSuspensionForceN = Newtons;
+		LeftWheel->ResetDamperDelta();
 	}
 	if (RightWheel)
 	{
-		RightWheel->MaxSuspensionForceN = Newtons;
+		RightWheel->ResetDamperDelta();
 	}
 }
 
@@ -212,21 +282,55 @@ void UVehicleAxleComponent::UpdateSuspensionSweeps()
 	DrawDebugTelemetry();
 }
 
+float UVehicleAxleComponent::ComputeEffectiveSuspensionCapN() const
+{
+	float CapN = TunedMaxSuspensionForceN; // 0 = uncapped (tuned side)
+	if (HardVerticalForceCapN > KINDA_SMALL_NUMBER)
+	{
+		CapN =
+			(CapN > KINDA_SMALL_NUMBER) ? FMath::Min(CapN, HardVerticalForceCapN) : HardVerticalForceCapN;
+	}
+	return CapN;
+}
+
 void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody)
 {
-	// 1) Spring / damper / tire forces of both wheels inside the chassis substep.
+	// Alt+Tab / hitch guard (defense-in-depth duplicate of AVehiclePawn::CustomPhysics): clamp
+	// the substep delta BEFORE any compression-velocity / damper / force math; on a pathological
+	// frame (dt > 0.1 s or ~zero) zero the damper velocity so no phantom impulse is injected.
+	const bool bPathologicalDeltaTime =
+		DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
+	const float SafeDt = FMath::Clamp(DeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
+	if (bPathologicalDeltaTime)
+	{
+		ResetDamperState();
+	}
+
+	// Numerical-stability ceiling: ONE wheel's total vertical force (spring + damper + bump stop)
+	// never exceeds the effective cap, even on an extreme impact.
+	const float EffectiveCapN = ComputeEffectiveSuspensionCapN();
 	if (LeftWheel)
 	{
-		LeftWheel->SimulateSuspension(DeltaTime, ChassisBody);
+		LeftWheel->MaxSuspensionForceN = EffectiveCapN;
 	}
 	if (RightWheel)
 	{
-		RightWheel->SimulateSuspension(DeltaTime, ChassisBody);
+		RightWheel->MaxSuspensionForceN = EffectiveCapN;
+	}
+
+	// 1) Spring / damper / tire forces of both wheels inside the chassis substep.
+	if (LeftWheel)
+	{
+		LeftWheel->SimulateSuspension(SafeDt, ChassisBody);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SimulateSuspension(SafeDt, ChassisBody);
 	}
 	// 2) AxleDependency force transfer (anti-roll bar / solid axle beam).
 	ApplyCouplingForces(ChassisBody);
 	// 3) Inter-wheel differential lock.
-	CoupleWheelSpeeds(DeltaTime);
+	CoupleWheelSpeeds(SafeDt);
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +422,7 @@ void UVehicleAxleComponent::DrawDebugTelemetry() const
 	const FVector RightPoint = RightWheel->GetContactPointWorld();
 	const FColor Color = bAxleDiffLocked ? FColor::Yellow : FColor::Cyan;
 
-	DrawDebugLine(World, LeftPoint, RightPoint, Color, false, -1.f, 0, 1.f);
+	DrawDebugLine(World, LeftPoint, RightPoint, Color, false, -1.f, DebugDrawDepthPriority, 1.f);
 	DrawDebugString(World, GetComponentLocation(),
 					FString::Printf(TEXT("Axle  steer %.1f deg  dependency %.2f  %s"), SteerAngleDeg, AxleDependency,
 									bAxleDiffLocked ? TEXT("DIFF LOCKED") : TEXT("diff open")),

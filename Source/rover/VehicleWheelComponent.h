@@ -44,8 +44,13 @@ public:
 	// Configuration
 	// ------------------------------------------------------------------
 
-	/** Wheel / tire / suspension tuning asset. Falls back to a shared safe default when null. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel")
+	/**
+	 * Axle-wide wheel / tire / suspension tuning asset, pushed by UVehicleAxleComponent::BeginPlay
+	 * so both wheels of an axle always share one symmetric configuration. Read-only: configure the
+	 * asset on the owning axle (UVehicleAxleComponent::WheelData), never per wheel. Falls back to a
+	 * shared safe default when null.
+	 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel", Transient)
 	TObjectPtr<UVehicleWheelData> WheelConfig = nullptr;
 
 	/** Trace channel used by the suspension sweep. */
@@ -56,8 +61,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
 	bool bSweepComplex = true;
 
-	/** Static mesh used as the visual tire; applied to TireMesh when set (falls back to the Blueprint assignment). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual")
+	/** Visual tire mesh pushed by the owning axle and applied to TireMesh (read-only per wheel). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel|Visual", Transient)
 	TObjectPtr<UStaticMesh> TireMeshOverride = nullptr;
 
 	/** Visual tire mesh child (moved along the virtual swing-arm arc, non-physical). */
@@ -104,6 +109,12 @@ public:
 	// Commands (called by UVehicleAxleComponent / AVehiclePawn)
 	// ------------------------------------------------------------------
 
+	/**
+	 * Symmetric configuration push from the owning axle (UVehicleAxleComponent::BeginPlay, runtime).
+	 * A null asset resets this wheel to the shared transient defaults inside GetEffectiveConfig().
+	 */
+	void SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride);
+
 	/** Steer angle command for this frame, degrees. */
 	void SetSteerAngle(float Degrees);
 
@@ -112,6 +123,11 @@ public:
 
 	/** Brake torque command for this frame, N*m per wheel. */
 	void SetBrakeTorque(float NewtonMeters);
+
+	/** Alt+Tab / hitch recovery: previous compression := current compression, so the next
+	 *  suspension substep computes zero damper velocity (no phantom impulse after a huge frame).
+	 *  Physics thread only, called by UVehicleAxleComponent::ResetDamperState. */
+	void ResetDamperDelta();
 
 	/** Safety cap for the spring / bump-stop force of this wheel, Newtons (0 = uncapped).
 	 *  Set by the pawn from the chassis mass so a light rover cannot be launched by the bump stop. */
@@ -199,6 +215,11 @@ private:
 
 	// Compression velocity from the previous substep, cm/s (damper input).
 	float LastCompressionVelocityCmPerS = 0.f;
+
+	// One-shot damper freeze, set by ResetDamperDelta after a pathological frame (pause /
+	// Alt+Tab): the next substep computes zero compression velocity regardless of the length
+	// delta, then the flag clears itself.
+	bool bFreezeDamperNextSubstep = false;
 
 	// Integrated visual spin angle, degrees.
 	float VisualSpinAngleDeg = 0.f;

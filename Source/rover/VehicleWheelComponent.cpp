@@ -5,6 +5,7 @@
 
 #include "Components/StaticMeshComponent.h"
 #include "DrawDebugHelpers.h"
+#include "Engine/Scene.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
@@ -26,6 +27,9 @@ constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
 constexpr float MaxDamperVelocityCmPerS = 1000.0f;
+// Debug geometry depth priority: SDPG_Foreground renders with the depth test disabled, so the
+// telemetry lines / spheres stay visible through the chassis, terrain and obstacles.
+constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 } // namespace
 
 UVehicleWheelComponent::UVehicleWheelComponent()
@@ -46,6 +50,20 @@ UVehicleWheelComponent::UVehicleWheelComponent()
 // ---------------------------------------------------------------------------
 // Commands (called by UVehicleAxleComponent / AVehiclePawn, game thread)
 // ---------------------------------------------------------------------------
+
+void UVehicleWheelComponent::SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride)
+{
+	// Unconditional assignment (null allowed): the axle is the single source of truth, so a null
+	// asset must reset BOTH wheels to the shared transient defaults and keep the pair symmetric.
+	WheelConfig = InWheelData;
+	TireMeshOverride = InTireMeshOverride;
+
+	// Apply the tire mesh right away so the first rendered frame already shows it.
+	if (TireMesh && TireMeshOverride && TireMesh->GetStaticMesh() != TireMeshOverride)
+	{
+		TireMesh->SetStaticMesh(TireMeshOverride);
+	}
+}
 
 void UVehicleWheelComponent::SetSteerAngle(float Degrees)
 {
@@ -152,7 +170,7 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 	EnsureDefaultConfig();
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
 
-	// Blueprint convenience: apply the visual tire override once.
+	// Safety net: apply the axle-driven tire override if it was not applied at BeginPlay yet.
 	if (TireMesh && TireMeshOverride && TireMesh->GetStaticMesh() != TireMeshOverride)
 	{
 		TireMesh->SetStaticMesh(TireMeshOverride);
@@ -249,6 +267,17 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 	DrawDebugTelemetry(); // game thread only; internally checks the flag
 }
 
+void UVehicleWheelComponent::ResetDamperDelta()
+{
+	// Previous compression := current compression: the next substep's damper velocity is zero.
+	// SuspensionLengthCm at this point is the length from the last substep / game-thread sweep
+	// (close to the freshly recomputed one); the one-shot freeze below guarantees exact zero
+	// regardless, so a frame after a pause / Alt+Tab cannot inject a phantom damper impulse.
+	LastSuspensionLengthCm = SuspensionLengthCm;
+	LastCompressionVelocityCmPerS = 0.f;
+	bFreezeDamperNextSubstep = true;
+}
+
 // ---------------------------------------------------------------------------
 // Physics substep (physics thread, called by AVehiclePawn::CustomPhysics)
 // ---------------------------------------------------------------------------
@@ -282,10 +311,15 @@ void UVehicleWheelComponent::SimulateSuspension(float DeltaTime, FBodyInstance* 
 
 	// Compression & damper velocity (cm, cm/s). Compression is x = RestLength - Length, so the
 	// compression velocity is the NEGATED length rate: positive while the suspension compresses.
+	// One-shot freeze after a pathological frame (pause / Alt+Tab, see ResetDamperDelta): the
+	// damper sees zero velocity for that substep, so it cannot fire a phantom impulse.
 	const float CompressionCm = FMath::Max(0.f, Cfg.RestLengthCm - LengthCm);
 	const float CompressionVelocityCmPerS =
-		FMath::Clamp((LastSuspensionLengthCm - LengthCm) / DeltaTime, -MaxDamperVelocityCmPerS,
-					 MaxDamperVelocityCmPerS);
+		bFreezeDamperNextSubstep
+			? 0.f
+			: FMath::Clamp((LastSuspensionLengthCm - LengthCm) / DeltaTime, -MaxDamperVelocityCmPerS,
+						   MaxDamperVelocityCmPerS);
+	bFreezeDamperNextSubstep = false;
 	LastSuspensionLengthCm = LengthCm;
 	LastCompressionVelocityCmPerS = CompressionVelocityCmPerS;
 	Compression01 = FMath::Clamp(CompressionCm / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
@@ -449,11 +483,43 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	}
 
 	const FVector Hardpoint = GetComponentLocation();
-	const FVector Contact = bSweepHitCached ? CachedImpactPoint : (Hardpoint + FVector(0.f, 0.f, -SuspensionLengthCm));
+	const FVector DownWorld = GetComponentQuat().RotateVector(FVector(0.f, 0.f, -1.f));
+	const FVector Contact = bSweepHitCached ? CachedImpactPoint : (Hardpoint + DownWorld * SuspensionLengthCm);
 	const FColor Color = bIsGrounded ? FColor::Green : FColor::Red;
 
-	DrawDebugLine(World, Hardpoint, Contact, Color, false, -1.f, 0, 1.5f);
-	DrawDebugSphere(World, Contact, 6.f, 8, Color, false, -1.f, 0, 1.5f);
+	// Foreground depth priority = depth test disabled: the telemetry stays visible through
+	// the chassis, terrain and obstacles instead of being occluded by them.
+	DrawDebugLine(World, Hardpoint, Contact, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
+	DrawDebugSphere(World, Contact, 6.f, 8, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
+
+	// Sweep visualization (same no-depth-test priority): the full rest-length sweep axis plus
+	// the tire footprint shape at the current wheel center.
+	const UVehicleWheelData& Cfg = GetEffectiveConfig();
+	const FColor SweepAxisColor(64, 64, 64);
+	DrawDebugLine(World, Hardpoint, Hardpoint + DownWorld * Cfg.RestLengthCm, SweepAxisColor, false, -1.f,
+				  DebugDrawDepthPriority, 0.5f);
+
+	const FVector WheelCenter = Hardpoint + DownWorld * FMath::Clamp(SuspensionLengthCm, 0.f, Cfg.RestLengthCm);
+	const float ShapeRadiusCm = FMath::Max(Cfg.SweepRadiusCm, 1.f);
+	if (Cfg.SweepShape == EWheelSweepShape::Capsule)
+	{
+		// FCollisionShape capsules run along their local X; UpdateSuspensionSweep() rotates that
+		// axis onto the wheel spin axis, so the cap centers sit at +-(HalfHeight - Radius) on it.
+		const FQuat SteerQuat = GetComponentQuat() * FQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
+		const FQuat CapsuleQuat = SteerQuat * FQuat(FVector::ZAxisVector, HALF_PI);
+		const FVector SpinAxisWorld = CapsuleQuat.RotateVector(FVector(1.f, 0.f, 0.f)).GetSafeNormal();
+		const float CapOffsetCm = FMath::Max(FMath::Max(Cfg.CapsuleHalfHeightCm, 0.f) - ShapeRadiusCm, 0.f);
+		const FVector CapA = WheelCenter + SpinAxisWorld * CapOffsetCm;
+		const FVector CapB = WheelCenter - SpinAxisWorld * CapOffsetCm;
+		DrawDebugLine(World, CapA, CapB, Color, false, -1.f, DebugDrawDepthPriority, 1.f);
+		DrawDebugSphere(World, CapA, ShapeRadiusCm, 10, Color, false, -1.f, DebugDrawDepthPriority, 0.5f);
+		DrawDebugSphere(World, CapB, ShapeRadiusCm, 10, Color, false, -1.f, DebugDrawDepthPriority, 0.5f);
+	}
+	else
+	{
+		DrawDebugSphere(World, WheelCenter, ShapeRadiusCm, 10, Color, false, -1.f, DebugDrawDepthPriority, 0.5f);
+	}
+
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
 					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1frad/s  Mu %.2f"),
 									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,
