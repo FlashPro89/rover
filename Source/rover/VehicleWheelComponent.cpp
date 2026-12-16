@@ -20,8 +20,16 @@ constexpr float NewtonsToNative = 100.0f;
 constexpr float NewtonMetersPerCmToNewtons = 100.0f;
 // Force[N] -> torque[N*m] at a radius in cm: T = F * R / 100.
 constexpr float NewtonsPerCmToNewtonMeters = 0.01f;
-// Kinematic coupling binding the spin to the rolling speed while within the traction limit.
+// SLIDE regime (saturated friction circle): loose kinetic-friction coupling binding the spin to
+// the rolling speed; the surplus (wheelspin in mud, handbrake lock-up) survives as slip.
 constexpr float RollingCouplingRate = 12.0f;
+// STICK regime (unsaturated friction circle): residual slip below this threshold snaps the spin
+// exactly onto the rolling speed, so braking to a stop stays visually synchronized with the
+// ground travel (rad/s; ~1.2 m/s of surface speed at a 40 cm rolling radius).
+constexpr float StickSlipSnapRadPerS = 3.0f;
+// STICK regime recovery rate (1/s) from a LARGE slip (landing, spin-down): converges within a
+// frame or two; small slips never build up because of the snap threshold above.
+constexpr float StickCouplingRate = 40.0f;
 // Deadzone (cm/s) that smooths the brake direction sign around a standstill.
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
@@ -101,6 +109,13 @@ void UVehicleWheelComponent::SetBrakeTorque(float NewtonMeters)
 	BrakeTorqueNm = FMath::Max(0.f, NewtonMeters);
 }
 
+void UVehicleWheelComponent::SetHandbrakeTorque(float NewtonMeters)
+{
+	EnsureDefaultConfig();
+	// Uncapped by the service-brake ABS on purpose: the handbrake / auto-hold locks the wheel.
+	HandbrakeTorqueNm = FMath::Max(0.f, NewtonMeters);
+}
+
 void UVehicleWheelComponent::SetAngularVelocity(float RadiansPerSecond)
 {
 	WheelAngularVelocity = RadiansPerSecond;
@@ -134,6 +149,8 @@ FVehicleWheelTelemetry UVehicleWheelComponent::GetTelemetry() const
 	Telemetry.SuspensionLengthCm = SuspensionLengthCm;
 	Telemetry.NormalLoadN = NormalLoadN;
 	Telemetry.WheelAngularVelocity = WheelAngularVelocity;
+	Telemetry.SlipRadPerS = WheelAngularVelocity - LastRollingOmegaRadPerS;
+	Telemetry.bIsSliding = bContactSliding;
 	Telemetry.SteerAngleDeg = SteerAngleDeg;
 	Telemetry.SurfaceFriction = SurfaceFriction;
 	Telemetry.RollingResistance = RollingResistance;
@@ -223,11 +240,14 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 		RootTM.InverseTransformVectorNoScale(SteeredQuat.RotateVector(FVector::ForwardVector)).GetSafeNormal();
 
 	// ---------------------------------------------------------------
-	// Shape sweep: the shape represents the tire footprint, so curbs,
-	// logs and rocks are rolled over smoothly instead of spiking a ray.
+	// Shape sweep: the shape represents the tire footprint (cross-section), so curbs,
+	// logs and rocks are rolled over smoothly instead of spiking a ray. The sweep reaches
+	// past the footprint radius by the wheel-radius surplus so full droop still puts the
+	// VISUAL tire bottom (WheelRadiusCm below the center) exactly onto the ground.
 	// ---------------------------------------------------------------
+	const float ExtraSweepDepthCm = FMath::Max(0.f, Cfg.WheelRadiusCm - FMath::Max(Cfg.SweepRadiusCm, 1.f));
 	const FVector Start = MyTM.GetLocation();
-	const FVector End = Start + DownWorld * Cfg.RestLengthCm;
+	const FVector End = Start + DownWorld * (Cfg.RestLengthCm + ExtraSweepDepthCm);
 
 	FCollisionShape Shape;
 	FQuat SweepRotation = SteeredQuat;
@@ -256,9 +276,10 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 		CachedImpactPoint = Hit.ImpactPoint;
 		CachedImpactNormal = Hit.ImpactNormal.GetSafeNormal();
 		CachePhysicalMaterial(Hit.PhysMaterial.Get());
-		// For sweeps FHitResult::Distance is the distance traveled by the shape center,
-		// which is exactly the suspension length (hardpoint -> wheel center).
-		SuspensionLengthCm = FMath::Clamp(Hit.Distance, 0.f, Cfg.RestLengthCm);
+		// For sweeps FHitResult::Distance is the distance traveled by the shape center. Subtract
+		// the extra sweep depth so the wheel center (and the tire mesh) ends up exactly
+		// WheelRadiusCm above the contact: the footprint shape only models the tread band.
+		SuspensionLengthCm = FMath::Clamp(Hit.Distance - ExtraSweepDepthCm, 0.f, Cfg.RestLengthCm);
 	}
 	else
 	{
@@ -325,10 +346,12 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	if (bSweepHitCached)
 	{
 		const float ToContactCm = FVector::DotProduct(CachedImpactPoint - HardpointWorld, DownWorld);
-		// Subtract the shape contact offset so flat ground reproduces the sweep length exactly;
-		// on curb edges this term shrinks smoothly (the tire climbs the obstacle).
+		// Subtract the WHEEL radius projected onto the suspension axis: the tire center rides one
+		// rolling radius above the contact along the contact normal. On flat ground this term is
+		// exactly WheelRadiusCm (the tire bottom touches the ground); on curb edges it shrinks
+		// smoothly (the tire climbs the obstacle).
 		const float ContactOffsetCm =
-			Cfg.SweepRadiusCm * FMath::Max(0.f, -FVector::DotProduct(DownWorld, CachedImpactNormal));
+			FMath::Max(Cfg.WheelRadiusCm, 1.f) * FMath::Max(0.f, -FVector::DotProduct(DownWorld, CachedImpactNormal));
 		LengthCm = FMath::Clamp(ToContactCm - ContactOffsetCm, 0.f, Cfg.RestLengthCm);
 	}
 	SuspensionLengthCm = LengthCm;
@@ -411,6 +434,9 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	float AppliedForceN = 0.f;
 	float LateralForceN = 0.f;
 	float RollingOmega = WheelAngularVelocity;
+	// Effective brake torque of this substep: ABS-capped service brake + uncapped handbrake /
+	// auto-hold. Recomputed with the ABS cap below (grounded, loaded wheels only).
+	float TotalBrakeTorqueNm = BrakeTorqueNm + HandbrakeTorqueNm;
 	if (bIsGrounded && NormalLoadN > KINDA_SMALL_NUMBER)
 	{
 		const FVector BodyVelocity = ChassisBody->GetUnrealWorldVelocity();
@@ -424,11 +450,26 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 		const float LateralSpeedCmS = FVector::DotProduct(ContactVelocity, RightWorld);
 
 		const float WheelRadiusCm = FMath::Max(Cfg.WheelRadiusCm, 1.f);
+		// Simple ABS: cap the SERVICE brake at a fraction of the friction torque capacity while
+		// the wheel rolls on the ground, so the brake demand never saturates the contact patch
+		// (stick regime: the tire keeps rolling with the ground instead of a visible lock-up).
+		// The handbrake / auto-hold channel is added AFTER the cap: it locks by design.
+		float EffectiveServiceBrakeNm = BrakeTorqueNm;
+		if (Cfg.bServiceBrakeABS)
+		{
+			// Friction torque capacity, N*m: T = mu * Load * R / 100.
+			const float GripTorqueCapacityNm =
+				SurfaceFriction * NormalLoadN * WheelRadiusCm * NewtonsPerCmToNewtonMeters;
+			EffectiveServiceBrakeNm =
+				FMath::Min(EffectiveServiceBrakeNm, Cfg.BrakeABSGripUsage * GripTorqueCapacityNm);
+		}
+		TotalBrakeTorqueNm = EffectiveServiceBrakeNm + HandbrakeTorqueNm;
+
 		// Requested drive force: T[N*m] -> N at a radius in cm: F = T * 100 / R.
 		float RequestedForceN = DriveTorqueNm * NewtonMetersPerCmToNewtons / WheelRadiusCm;
 		// Brake opposes the ground speed (soft sign to avoid jitter around a standstill).
 		const float BrakeDirection = FMath::Clamp(SpeedAlongRollCmS / BrakeSpeedDeadzoneCmPerS, -1.f, 1.f);
-		RequestedForceN -= BrakeDirection * BrakeTorqueNm * NewtonMetersPerCmToNewtons / WheelRadiusCm;
+		RequestedForceN -= BrakeDirection * TotalBrakeTorqueNm * NewtonMetersPerCmToNewtons / WheelRadiusCm;
 		// Rolling resistance always opposes the motion, scaled by the surface multiplier.
 		RequestedForceN -=
 			FMath::Sign(SpeedAlongRollCmS) * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
@@ -437,11 +478,15 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 		// lateral term nothing resists sideways slip and the rover drifts like on ice: braking
 		// only fights the forward component of the velocity.
 		const float TractionLimitN = FMath::Max(SurfaceFriction * NormalLoadN, 0.f);
+		// Contact regime of this substep for the spin integration below: the patch SLIDES when
+		// the longitudinal demand (or the combined demand) exceeds the friction circle.
+		bContactSliding = FMath::Abs(RequestedForceN) > TractionLimitN;
 		AppliedForceN = FMath::Clamp(RequestedForceN, -TractionLimitN, TractionLimitN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
 		const float LateralDemandN = -LateralSpeedCmS * (TractionLimitN / LateralSaturationSpeed);
 		LateralForceN = FMath::Clamp(LateralDemandN, -TractionLimitN, TractionLimitN);
 		const float CombinedAbsN = FMath::Sqrt(AppliedForceN * AppliedForceN + LateralForceN * LateralForceN);
+		bContactSliding = bContactSliding || CombinedAbsN > TractionLimitN;
 		if (CombinedAbsN > TractionLimitN)
 		{
 			// Combined slip exceeds the circle: scale both components down to the limit.
@@ -469,23 +514,52 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	// Brake opposes the spin: integrate the deceleration but never let it flip the spin sign
 	// within one substep. The sign() friction is rigid, and at large substep deltas (throttled /
 	// unfocused-editor frames) it would buzz around zero instead of bringing the wheel to rest.
-	const float BrakeDeltaOmega = BrakeTorqueNm / FMath::Max(Cfg.WheelInertia, 0.01f) * SafeDt;
+	const float BrakeDeltaOmega = TotalBrakeTorqueNm / FMath::Max(Cfg.WheelInertia, 0.01f) * SafeDt;
 	const float BrakingDeltaOmega = FMath::Min(BrakeDeltaOmega, FMath::Abs(WheelAngularVelocity));
 	WheelAngularVelocity -= FMath::Sign(WheelAngularVelocity) * BrakingDeltaOmega;
 
-	if (bIsGrounded)
+	// ---------------------------------------------------------------
+	// Contact-patch coupling: STICK vs SLIDE.
+	// ---------------------------------------------------------------
+	if (bIsGrounded && !bContactSliding)
 	{
-		// Static friction binds the spin to the rolling speed while within the traction limit;
-		// any surplus (wheelspin / lock-up) survives as slip because the coupling is finite.
+		// STICK (demand inside the friction circle): static friction holds the patch, so the
+		// spin MUST equal the rolling speed. Snap exactly when the residual slip is small
+		// (normal rolling and braking to a stop stay lag-free and the tire mesh matches the
+		// ground travel), otherwise converge fast after a large transient (landing, spin-down).
+		const float SlipOmega = WheelAngularVelocity - RollingOmega;
+		if (FMath::Abs(SlipOmega) <= StickSlipSnapRadPerS)
+		{
+			WheelAngularVelocity = RollingOmega;
+		}
+		else
+		{
+			WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, StickCouplingRate);
+		}
+	}
+	else if (bIsGrounded)
+	{
+		// SLIDE (saturated circle, e.g. mud wheelspin, handbrake lock-up): kinetic friction
+		// binds the spin to the rolling speed only loosely; the surplus slip survives because
+		// the coupling is finite.
 		WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, RollingCouplingRate);
 	}
+
+	// Telemetry slip reference: rolling speed of the last grounded substep (0 when airborne).
+	LastRollingOmegaRadPerS = bIsGrounded ? RollingOmega : 0.f;
+
+	// Visual spin angle integrates on the PHYSICS thread (substep-accurate): with a sticking
+	// contact the accumulated angle equals the exact ground travel, so the tire mesh can never
+	// visibly slip against the chassis movement. UpdateVisualTransform only reads the angle.
+	VisualSpinAngleDeg =
+		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity) * SafeDt, 360.f);
 }
 
 // ---------------------------------------------------------------------------
 // Post-physics visuals (component tick, TG_PostPhysics)
 // ---------------------------------------------------------------------------
 
-void UVehicleWheelComponent::UpdateVisualTransform(float DeltaTime)
+void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 {
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
 	if (!TireMesh)
@@ -503,9 +577,9 @@ void UVehicleWheelComponent::UpdateVisualTransform(float DeltaTime)
 	const float ArmAngleRad = FMath::FastAsin(ArmSin);
 	const float ArcOffsetCm = Cfg.SwingArmLengthCm * (1.f - FMath::Cos(ArmAngleRad));
 
-	// Tire spin (about the wheel axle) + steering yaw + camber roll with compression.
-	VisualSpinAngleDeg =
-		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity) * DeltaTime, 360.f);
+	// Tire spin (about the wheel axle): VisualSpinAngleDeg integrates on the physics thread
+	// inside SimulateSuspension (substep-accurate, ground-locked while sticking), so the mesh
+	// rotation always matches the actual chassis movement. Steering yaw + camber below.
 	const float CamberDeg = Cfg.CamberAtFullTravelDeg * VisualCompression01;
 
 	const FQuat SteerQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
@@ -556,15 +630,21 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	DrawDebugLine(World, Hardpoint, Contact, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
 	DrawDebugSphere(World, Contact, 6.f, 8, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
 
-	// Sweep visualization (same no-depth-test priority): the full rest-length sweep axis plus
-	// the tire footprint shape at the current wheel center.
+	// Sweep visualization (same no-depth-test priority): the full sweep axis (rest length plus the
+	// wheel-radius surplus, matching UpdateSuspensionSweep), the tire footprint shape and the
+	// actual rolling-radius tire circle at the current wheel center.
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
+	const float ExtraSweepDepthCm = FMath::Max(0.f, Cfg.WheelRadiusCm - FMath::Max(Cfg.SweepRadiusCm, 1.f));
 	const FColor SweepAxisColor(64, 64, 64);
-	DrawDebugLine(World, Hardpoint, Hardpoint + DownWorld * Cfg.RestLengthCm, SweepAxisColor, false, -1.f,
-				  DebugDrawDepthPriority, 0.5f);
+	DrawDebugLine(World, Hardpoint, Hardpoint + DownWorld * (Cfg.RestLengthCm + ExtraSweepDepthCm), SweepAxisColor,
+				  false, -1.f, DebugDrawDepthPriority, 0.5f);
 
 	const FVector WheelCenter = Hardpoint + DownWorld * FMath::Clamp(SuspensionLengthCm, 0.f, Cfg.RestLengthCm);
 	const float ShapeRadiusCm = FMath::Max(Cfg.SweepRadiusCm, 1.f);
+	// Rolling-radius silhouette: when this sphere touches the ground the visual tire mesh does too
+	// (the center is kept exactly WheelRadiusCm above the contact).
+	DrawDebugSphere(World, WheelCenter, FMath::Max(Cfg.WheelRadiusCm, 1.f), 12, Color, false, -1.f,
+					DebugDrawDepthPriority, 0.5f);
 	if (Cfg.SweepShape == EWheelSweepShape::Capsule)
 	{
 		// FCollisionShape capsules run along their local X; UpdateSuspensionSweep() rotates that
@@ -585,8 +665,9 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	}
 
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
-					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1frad/s  Mu %.2f"),
+					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1f  slip %.1f  %s"),
 									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,
-									SurfaceFriction),
+									WheelAngularVelocity - LastRollingOmegaRadPerS,
+									bContactSliding ? TEXT("SLIDE") : TEXT("stick")),
 					nullptr, FColor::White, 0.f, true);
 }

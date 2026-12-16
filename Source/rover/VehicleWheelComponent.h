@@ -22,6 +22,12 @@ struct FBodyInstance;
  *    micro-explosions on curbs, logs and rocks.
  *  - Hooke spring + damper with bump/rebound limits, applied via AddForceAtLocation
  *    inside the chassis physics substep (no physics work on the component tick).
+ *  - Two-regime tire spin model: STICK (longitudinal demand inside the friction circle) locks
+ *    the spin onto the rolling speed, so the tire mesh always matches the ground travel;
+ *    SLIDE (saturated circle: mud wheelspin, handbrake lock-up) keeps the surplus slip through
+ *    a gentle viscous coupling.
+ *  - Simple ABS: the service brake is capped at a fraction of the available grip while rolling;
+ *    handbrake / auto-hold bypass the cap (they lock the wheel by design).
  *  - Visual tire mesh moved along a virtual swing-arm arc with natural camber tilt.
  *  - Physical material query under the contact patch for friction and rolling resistance.
  *
@@ -128,8 +134,14 @@ public:
 	/** Drive torque command for this frame, N*m per wheel. */
 	void SetDriveTorque(float NewtonMeters);
 
-	/** Brake torque command for this frame, N*m per wheel. */
+	/** Service brake torque command for this frame, N*m per wheel. Capped by the optional ABS
+	 *  at a fraction of the available grip while rolling (SimulateSuspension), so the contact
+	 *  patch stays unsaturated and the wheel keeps rolling with the ground. */
 	void SetBrakeTorque(float NewtonMeters);
+
+	/** Handbrake / auto-hold torque command for this frame, N*m per wheel. NEVER capped by the
+	 *  ABS: these brakes lock the wheel by design (drifting, holding on a slope). */
+	void SetHandbrakeTorque(float NewtonMeters);
 
 	/** Alt+Tab / hitch recovery: previous compression := current compression, so the next
 	 *  suspension substep computes zero damper velocity (no phantom impulse after a huge frame).
@@ -190,7 +202,9 @@ public:
 	 */
 	void SimulateSuspension(float SolverDeltaTime, FBodyInstance* ChassisBody);
 
-	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin. */
+	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin.
+	 *  The spin angle itself integrates on the physics thread (SimulateSuspension); DeltaTime is
+	 *  unused and kept for signature compatibility. */
 	void UpdateVisualTransform(float DeltaTime);
 
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType,
@@ -228,6 +242,10 @@ private:
 	float DriveTorqueNm = 0.f;
 	float BrakeTorqueNm = 0.f;
 
+	// Handbrake / auto-hold torque channel, N*m: bypasses the service-brake ABS cap on purpose
+	// (these brakes lock the wheel by design: drifting, holding on a slope).
+	float HandbrakeTorqueNm = 0.f;
+
 	// Compression velocity from the previous substep, cm/s (damper input).
 	float LastCompressionVelocityCmPerS = 0.f;
 
@@ -240,8 +258,19 @@ private:
 	// delta, then the flag clears itself.
 	bool bFreezeDamperNextSubstep = false;
 
-	// Integrated visual spin angle, degrees.
+	// Integrated visual spin angle, degrees. Integrated on the PHYSICS thread inside
+	// SimulateSuspension (substep-accurate): while the contact sticks, the accumulated angle
+	// equals the exact ground travel, so the tire mesh cannot visibly slip against the chassis
+	// movement. UpdateVisualTransform only reads it.
 	float VisualSpinAngleDeg = 0.f;
+
+	// Rolling speed reference of the last grounded substep, rad/s (0 when airborne): the
+	// telemetry slip readout subtracts it from WheelAngularVelocity.
+	float LastRollingOmegaRadPerS = 0.f;
+
+	// True when the last substep saturated the friction circle (sliding contact regime): the
+	// wheel spin decouples from the rolling speed and the surplus slip survives.
+	bool bContactSliding = false;
 
 	// Mirrored tire visual (right side of an axle): UpdateVisualTransform yaws the shared tire
 	// mesh 180 deg around its own vertical axis so the molded outward face points outwards.

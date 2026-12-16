@@ -208,6 +208,18 @@ void UVehicleAxleComponent::SetBrakeTorque(float TorquePerWheelNm)
 	}
 }
 
+void UVehicleAxleComponent::SetHandbrakeTorque(float TorquePerWheelNm)
+{
+	if (LeftWheel)
+	{
+		LeftWheel->SetHandbrakeTorque(TorquePerWheelNm);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetHandbrakeTorque(TorquePerWheelNm);
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Queries
 // ---------------------------------------------------------------------------

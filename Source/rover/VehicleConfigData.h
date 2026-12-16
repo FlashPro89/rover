@@ -170,7 +170,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
 	EWheelSweepShape SweepShape = EWheelSweepShape::Capsule;
 
-	/** Sweep shape radius (sphere radius / capsule radius), cm. Roughly the tire cross-section radius. */
+	/** Sweep FOOTPRINT radius (sphere radius / capsule radius), cm: roughly the tire cross-section
+	 *  radius, NOT the rolling radius. The wheel center is kept WheelRadiusCm above the contact;
+	 *  this shape only widens the ground query for smooth curb / log roll-over. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep",
 			  meta = (ClampMin = "1", UIMin = "5", UIMax = "60", Units = "cm"))
 	float SweepRadiusCm = 16.f;
@@ -180,7 +182,9 @@ public:
 			  meta = (ClampMin = "0", UIMin = "2", UIMax = "40", Units = "cm"))
 	float CapsuleHalfHeightCm = 10.f;
 
-	/** Rolling radius of the tire used to convert torque/speed, cm. */
+	/** Rolling radius of the tire, cm. Converts torque/speed (drive force, ABS capacity, wheel spin)
+	 *  AND defines the suspension geometry: the wheel center is kept exactly this radius above the
+	 *  ground contact, so it must match the actual visual tire mesh radius. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
 			  meta = (ClampMin = "1", UIMin = "20", UIMax = "100", Units = "cm"))
 	float WheelRadiusCm = 40.f;
@@ -204,6 +208,19 @@ public:
 	/** Optional curve mapping the surface friction to a rolling resistance multiplier. Fallback: constant 1. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire")
 	TObjectPtr<UCurveFloat> RollingResistanceCurve = nullptr;
+
+	/** Simple ABS: while the wheel rolls on the ground, cap the SERVICE brake at a fraction of
+	 *  the available grip (BrakeABSGripUsage) so the contact patch stays unsaturated and the
+	 *  tire keeps rolling with the ground (no visible lock-up slide). The handbrake and the
+	 *  automatic brake hold bypass the cap: they lock the wheel by design. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire")
+	bool bServiceBrakeABS = true;
+
+	/** Fraction of the friction torque capacity (mu * load * rolling radius) the ABS-capped
+	 *  service brake may use. 0.9 decelerates just below the traction limit (stick regime). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0.1", ClampMax = "1", UIMin = "0.5", UIMax = "1"))
+	float BrakeABSGripUsage = 0.9f;
 
 	// ------------------------------------------------------------------
 	// Visual swing arm

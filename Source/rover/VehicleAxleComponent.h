@@ -146,8 +146,12 @@ public:
 	/** Drive torque command for this frame, N*m per wheel. */
 	void SetDriveTorque(float TorquePerWheelNm);
 
-	/** Brake torque command for this frame, N*m per wheel. */
+	/** Service brake torque command for this frame, N*m per wheel (ABS-capped per wheel). */
 	void SetBrakeTorque(float TorquePerWheelNm);
+
+	/** Handbrake / auto-hold torque command for this frame, N*m per wheel (never ABS-capped:
+	 *  these brakes lock the wheels by design). */
+	void SetHandbrakeTorque(float TorquePerWheelNm);
 
 	/** Tuned safety cap for the spring / bump-stop force of both wheels, Newtons (0 = uncapped).
 	 *  SimulateAxle combines it with the hard numerical ceiling (HardVerticalForceCapN). */

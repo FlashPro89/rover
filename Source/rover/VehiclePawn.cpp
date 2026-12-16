@@ -518,6 +518,9 @@ void AVehiclePawn::UpdateDrivingInputs(float /*DeltaSeconds*/)
 
 	// Service brakes on every axle; handbrake axles additionally get the parking torque and the
 	// powertrain-driven auto brake hold (R <-> D shift delay at a standstill) adds its clamp.
+	// Channels are kept SEPARATE on purpose: the service brake goes through the wheel's ABS cap
+	// (wheels keep rolling with the ground while braking), while the auto hold and the parking
+	// brake bypass the cap - they lock the wheels by design (holding on a slope, drifting).
 	const float AutoHoldTorque = (Powertrain && Powertrain->IsAutoBrakeHoldActive()) ? AutoBrakeHoldTorqueNm : 0.f;
 	const float ServiceTorque = BrakeCommand * ServiceBrakeTorqueNm;
 	const float ParkingTorque = bHandbrakeActive ? HandbrakeTorqueNm : 0.f;
@@ -525,7 +528,8 @@ void AVehiclePawn::UpdateDrivingInputs(float /*DeltaSeconds*/)
 	{
 		if (Axle)
 		{
-			Axle->SetBrakeTorque(ServiceTorque + AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
+			Axle->SetBrakeTorque(ServiceTorque);
+			Axle->SetHandbrakeTorque(AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
 		}
 	}
 }

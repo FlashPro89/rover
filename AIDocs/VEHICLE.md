@@ -63,14 +63,21 @@ AVehiclePawn::Tick (game thread) - строго в этом порядке:
          шасси к кэш-точке контакта -> F = k*compression + c*velocity + bumpstop ->
          AddForceAtPosition (N x 100); продольные: drive - brake - rolling resistance ->
          clamp по кругу трения (mu * Load) -> AddForceAtPosition;
-         интеграция omega колеса (WheelInertia) + вязкое сцепление с rolling speed (тормоз не переламывает знак omega за субстеп) сцепление с rolling speed
+         интеграция omega колеса (WheelInertia) + сцепление с rolling speed по режимам:
+          STICK (не насыщено) - точный snap omega к rolling speed при слипе <= 3 рад/с
+          (иначе быстрый interp rate 40); SLIDE (насыщено: грязь, ручник) - мягкое вязкое
+          сцепление rate 12, пробуксовка/блокировка сохраняются; рабочий тормоз клампится
+          мини-ABS до BrakeABSGripUsage x mu x Load x R (пятно контакта не насыщается),
+          ручник/auto-hold идут отдельным каналом БЕЗ клампа (блокировка по дизайну);
+          тормоз не переламывает знак omega за субстеп; VisualSpinAngleDeg интегрируется
+          В СУБСТЕПЕ (при stick = точный пробег земли, меш не скользит относительно кузова)
       2. Axle->ApplyCouplingForces - AxleDependency: ARB (0.1-0.4), solid beam (0.8-1.0, x2)
       3. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
    v
 TG_PostPhysics (game thread)
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
    (SwingArmLengthCm), кватернион Steer(Yaw) x Spin(Y) x Camber(X) [x Mirror(Z, 180°)
-   на правой стороне] * compression
+   на правой стороне]; угол Spin уже проинтегрирован в субстепах физики (tick только читает)
 ```
 
 ### Потоковый контракт (не нарушать)
@@ -167,10 +174,18 @@ RPM выводится из средней угловой скорости ве�
 Свип вместо рейкаста (`SweepSingleByChannel`, Sphere/Capsule) → кэш контакта.
 В субстепе: Hooke `F = −k·x − c·v` + bump-stop (только толкает, ≥ 0),
 продольная сила (drive − brake − rolling resistance) с клампом по кругу трения
-`SurfaceFriction × NormalLoad` (friction из `UPhysicalMaterial` под пятном контакта),
-интеграция ω (WheelInertia) + вязкое сцепление с rolling speed (rate 12;
-избыток остаётся как пробуксовка/блокировка).
+`SurfaceFriction × NormalLoad` (friction из `UPhysicalMaterial` под пятном контакта).
+Рабочий тормоз проходит мини-ABS: кламп до `BrakeABSGripUsage × μ × Load × R`, пока колесо
+катится по земле — пятно контакта не насыщается, колёса крутятся точно с землёй до полной
+остановки; ручник и auto-hold идут отдельным каналом БЕЗ клампа (блокировка по дизайну).
+Интеграция ω (WheelInertia) с двумя режимами контакта:
+- **STICK** (спрос в пределах круга трения): при |слипе| ≤ 3 рад/с ω = rolling speed **точно**
+  (меш синхронен кузову, в т.ч. при торможении до нуля), при большом слипе — быстрый
+  interp (rate 40, сходимость 1–2 кадра: приземление, сброс газа после буксования);
+- **SLIDE** (круг насыщен: грязь, ручник): свободная интеграция + мягкое сцепление rate 12 —
+  пробуксовка/блокировка сохраняются (точка расширения под слип-кривую).
 Визуал: `TireMesh` (NoCollision) на дуге качания `SwingArmLengthCm` + camber при сжатии;
+угол спина интегрируется В СУБСТЕПЕ (physics thread), тик только читает;
 правая сторона получает разворот меша на 180° вокруг вертикали (`bMirrorRightTireMesh` на оси;
 зеркальный кватернион — **внутренний** множитель после Steer x Spin x Camber, так что
 направление вращения и крен остаются идентичными левой стороне).
@@ -221,6 +236,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | `SweepRadiusCm` | 16 | `CapsuleHalfHeightCm` | 10 |
 | `WheelRadiusCm` | 40 | `WheelInertia` | 1.5 кг·м² |
 | `RollingResistanceCoeff` | 0.015 | `RollingResistanceCurve` | null (константа 1) |
+| `bServiceBrakeABS` | true | `BrakeABSGripUsage` | 0.9 |
 | `SwingArmLengthCm` | 45 | `CamberAtFullTravelDeg` | 8 |
 
 ---
@@ -234,7 +250,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 5400 / ShiftDown 1900 RPM, cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, SwingArm 45 см, Camber 8° |
+| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, SwingArm 45 см, Camber 8°, ABS вкл 0.9·μ |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.
@@ -260,7 +276,12 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
    (раскладка в п. 3.1). Ввод работает сразу.
 8. Подвеска только толкает (`SuspensionForceN >= 0`), в воздухе полный вылет;
    торможение с мягким знаком (deadzone 30 см/с) — без дрожи на месте.
-9. Chassis использует профиль коллизии **"Vehicle"** и масс-оверрайд через
+9. Меш колеса «проскальзывает» при торможении/остановке = контакт насыщен (SLIDE).
+   Рабочий тормоз по умолчанию клампится мини-ABS (`bServiceBrakeABS`,
+   `BrakeABSGripUsage` на `UVehicleWheelData`) — колёса катятся точно с землёй; телеметрия
+   колеса показывает `slip` и режим `stick|SLIDE`. Ручник и auto-hold блокируют колёса
+   сознательно (без ABS).
+10. Chassis использует профиль коллизии **"Vehicle"** и масс-оверрайд через
    `SetMassOverride` — масса из ассета меша игнорируется, крутить `ChassisMassKg`.
 
 ---
@@ -271,7 +292,7 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 - Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff над кузовом;
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
-  compression % / load N / omega / mu.
+  compression % / load N / omega / slip рад/с / stick|SLIDE.
 
 Вся debug-геометрия (линии, сферы, оси координат) рисуется с
 `DepthPriority = SDPG_Foreground` — **depth-тест отключен**, телеметрия видна сквозь кузов,

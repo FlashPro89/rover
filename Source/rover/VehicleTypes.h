@@ -56,4 +56,13 @@ struct FVehicleWheelTelemetry
 	/** Rolling resistance multiplier sampled from the physical material under the contact patch. */
 	UPROPERTY(BlueprintReadOnly, Category = "Vehicle|Wheel")
 	float RollingResistance = 1.f;
+
+	/** Signed longitudinal slip of the contact patch (wheel spin - rolling speed), rad/s.
+	 *  ~0 while the tire sticks to the ground; large during wheelspin / brake lock-up. */
+	UPROPERTY(BlueprintReadOnly, Category = "Vehicle|Wheel")
+	float SlipRadPerS = 0.f;
+
+	/** True when the tire demand saturated the friction circle (sliding contact regime). */
+	UPROPERTY(BlueprintReadOnly, Category = "Vehicle|Wheel")
+	bool bIsSliding = false;
 };
