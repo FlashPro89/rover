@@ -12,7 +12,7 @@
 
 | Файл | Назначение |
 |---|---|
-| `VehiclePawn.h/.cpp` | `AVehiclePawn` — пешка: шасси, камеры, ввод, руление, тормоза, регистрация кастом-физики |
+| `VehiclePawn.h/.cpp` | `AVehiclePawn` — пешка: шасси, камеры, ввод, руление (сглаживание на GT), тормоза; `AsyncPhysicsTickActor` — вся симуляция на physics thread (60 Гц) |
 | `VehiclePowertrainComponent.h/.cpp` | `UVehiclePowertrainComponent` — двигатель, КПП, раздатка, межосевой дифференциал (game thread) |
 | `VehicleAxleComponent.h/.cpp` | `UVehicleAxleComponent` — ось: пара колёс, Ackermann, связь подвески, межколёсный дифференциал |
 | `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, визуал |
@@ -21,7 +21,13 @@
 
 ---
 
-## 2. Пайплайн кадра
+## 2. Пайплайн кадра (нативный async physics, фиксированные 60 Гц)
+
+Вся физика вездехода выполняется в **нативном асинхронном физическом тике** UE 5.9:
+`AVehiclePawn::AsyncPhysicsTickActor` на Physics Thread с СТРОГО фиксированным шагом
+(`DeltaTime` == `Async Fixed Time Step Size` = `0.016667 c` из Project Settings →
+Tick Physics Async = True, Substepping = False). Рендер-FPS больше не влияет на симуляцию:
+пауза/Alt+Tab/просадка кадра не растягивают шаг солвера — async-тик продолжает идти на 60 Гц.
 
 ```
 Клавиша (Enhanced Input)
@@ -29,64 +35,71 @@
    |  OnLowRangeToggle -> Powertrain->ToggleLowRange();  OnDiffLockToggle -> ToggleCenterDiffLock()
    |  OnCameraToggle -> ToggleCameraView();  OnDebugDrawToggle -> SetTelemetryEnabled()
    v
-AVehiclePawn::Tick (game thread) - строго в этом порядке:
-   1) UpdateSteering      - FInterpConstantTo к RawSteeringInput (SteerSpeed / SteerReturnSpeed),
-                            раздача углов: нормализованная команда (-1..1) умножается на MaxSteerAngleDeg КАЖДОЙ
-                            рулевой оси -> все рулевые оси стартуют и доходят до полного выворота
-                            одновременно (синхронное мультиосевое руление); каждой оси передается
-                            её WheelBase = расстояние до якоря центра поворота, Ackermann L/R внутри оси
-   2) UpdateDrivingInputs - Powertrain->SetThrottle(); BrakeInput * ServiceBrakeTorqueNm на все оси
-                            + HandbrakeTorqueNm на оси с bHandbrakeAxle
-   3) UpdateSuspensionSweeps - Axle->UpdateSuspensionSweeps() -> Wheel::UpdateSuspensionSweep():
-                            SweepSingleByChannel (Sphere/Capsule), кэш contact point / normal /
-                            PhysicalMaterial / длины подвески + chassis-relative геометрия
-   4) Powertrain->UpdatePowertrain(dt):
-                            сглаживание газа -> UpdateGearing (авто-КПП, R при WheelRPM < 60)
-                            -> UpdateEngineRPM (omega колеса x КПП x главная x LOW -> RPM ->
-                               FInterpTo -> clamp Idle..Max -> TorqueCurve - торможение двигателем)
-                            -> DistributeDriveTorque (T = Tдв x КПП x главная x LOW x КПД;
-                               split: при bCenterDiffLocked поровну, иначе по весу "на земле")
-                            -> Axle->SetDriveTorque() -> Wheel::SetDriveTorque()
-   5) DrawPawnTelemetry (если bShowDebugTelemetry)
+AVehiclePawn::Tick (game thread - ТОЛЬКО ввод/камера/дебаг):
+   1) UpdateSteering       - FInterpConstantTo к RawSteeringInput -> нормализованная команда
+                             SteeringInput (-1..1). Раздача углов по осям НЕ здесь (см. physics thread)
+   2) PublishControlCommands - reverse-as-brake маршрутизация (скорость по GT-зеркалу физики),
+                             снимок команд {Throttle, Brake, Steer, Handbrake} под
+                             FCriticalSection -> PendingControlCommand
+   3) UpdateCameraOrbit    - орбита chase-камеры
+   4) 1 Hz flush лога async-тика + DrawPawnTelemetry (DrawDebugString/COM; оси и трансмиссия
+                             рисуют свою телеметрию здесь же)
    v
-Субстепинг солвера: `rover.cpp` (StartupModule) принудительно включает `bSubstepping`
-   (`MaxSubstepDeltaTime <= 1/60 c`, `MaxSubsteps >= 6`) — при dt > ~1/45 c явный демпфер неустойчив
-Физический субстеп (physics thread, N субстепов на кадр)
-   BodyInstance->AddCustomPhysics -> AVehiclePawn::CustomPhysics(СЫРОЙ dt, ChassisBody)
-   dt-защита (Alt+Tab/пауза): dt > 0.1 c или ~0 ->
-      Axle->ResetDamperState (скорость сжатия = 0 на кадр — демпфер без фантомного импульса)
-   -> Axle->SimulateAxle(СЫРОЙ dt) — защита продублирована; внутри колеса: SafeDt =
-      clamp(dt, 1/240, 1/30) только для математики скорости сжатия, а клампы устойчивости
-      считают от СЫРОГО dt; + жесткий потолок вертикальной силы колеса
-      (3.5 g доли массы шасси, min с MaxSuspensionForceN):
-      1. Wheel::SimulateSuspension - длина подвески пересчитывается от ТЕКУЩЕГО трансформа
-         шасси к кэш-точке контакта -> F = k*compression + c*velocity + bumpstop ->
-         AddForceAtPosition (N x 100); продольные: drive - brake - rolling resistance ->
-         clamp по кругу трения (mu * Load) -> AddForceAtPosition;
-         интеграция omega колеса (WheelInertia) + сцепление с rolling speed по режимам:
-          STICK (не насыщено) - точный snap omega к rolling speed при слипе <= 3 рад/с
-          (иначе быстрый interp rate 40); SLIDE (насыщено: грязь, ручник) - мягкое вязкое
-          сцепление rate 12, пробуксовка/блокировка сохраняются; рабочий тормоз клампится
-          мини-ABS до BrakeABSGripUsage x mu x Load x R (пятно контакта не насыщается),
-          ручник/auto-hold идут отдельным каналом БЕЗ клампа (блокировка по дизайну);
-          тормоз не переламывает знак omega за субстеп; VisualSpinAngleDeg интегрируется
-          В СУБСТЕПЕ (при stick = точный пробег земли, меш не скользит относительно кузова)
-      2. Axle->ApplyCouplingForces - AxleDependency: ARB (0.1-0.4), solid beam (0.8-1.0, x2)
-      3. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
+AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕДИНСТВЕННАЯ точка симуляции:
+   0) Снимок команд под FCriticalSection (4 POD-числа, без UObject-указателей)
+   1) Рулевая раздача: каждой рулевой оси Axle->SetSteerAngleNormalized(Steer, WheelBase оси)
+      (Ackermann L/R внутри оси; все рулевые оси доходят до полного выворота одновременно)
+   2) Powertrain->SetThrottle + UpdatePowertrain(dt): сглаживание газа -> UpdateGearing (авто-КПП,
+      R при WheelRPM < 60, auto brake hold) -> UpdateEngineRPM (omega колёс x КПП x главная x LOW
+      -> RPM -> FInterpTo -> clamp Idle..Max -> TorqueCurve - торможение двигателем)
+      -> DistributeDriveTorque (split: при bCenterDiffLocked поровну, иначе по весу "на земле")
+      -> Axle->SetDriveTorque() -> Wheel::SetDriveTorque()
+   3) Тормоза на оси: Service (через ABS-кап колес), Handbrake/AutoHold (без ABS, по дизайну)
+   4) Axle->SimulateAxle(dt, ChassisPTBody) на каждую ось (ChassisPTBody - живой хендл
+      Chaos::FRigidBodyHandle_Internal из FSingleParticlePhysicsProxy::GetPhysicsThreadAPI(),
+      решается пешкой ОДИН раз на тик; никаких FPhysicsCommand::ExecuteRead/ExecuteWrite - они
+      game-thread-only и читают устаревшую GT-позу):
+      a. Wheel::UpdateSuspensionSweep(ChassisPTBody): поза кузова напрямую из хендла
+         (X()/R() - актуальное состояние солвера этого же сабстепа); свип через
+         FPhysicsInterface::GeomSweepSingle по сцене (Sphere/Capsule, кузов игнорируется
+         кэш-фильтром owner) -> свежие contact point / normal / PhysicalMaterial / длина подвески
+      b. Wheel::SimulateSuspension(dt, ChassisPTBody): скорость в пятне контакта и масса тоже
+         напрямую из хендла (V()/W()/M()); клампы устойчивости + НЕЯВНЫЙ знаменатель
+         Denominator = 1 + (c*dt + k*dt^2) / (m*100); вертикальная сила стойки
+         (пружина + демпфер + бамп-стоп) / Denominator -> AddForce + AddTorque((хардпоинт-CoM)xF)
+         В ХАРДПОИНТ (верхняя опора стойки); продольные (drive - brake - rolling resistance) +
+         боковые силы -> AddForce + AddTorque В CONTACT POINT (полная тяга при старте с места;
+         боковое сцепление плавно масштабируется на скоростях < 100 см/с); все силы в нативных
+         кг·см/с² (Н × 100) и аккумулируются в солвер-тело ТЕКУЩЕГО сабстепа;
+         интеграция omega (STICK/SLIDE как раньше), spin-угол визуала интегрируется здесь же
+      c. Axle->ApplyCouplingForces - AxleDependency (ARB 0.1-0.4, solid beam 0.8-1.0 x2),
+         пара +F/-F через AddForce/AddTorque (Up из R() текущей позы)
+      d. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
    v
 TG_PostPhysics (game thread)
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
-   (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Spin(Y) x Camber(X) [x Mirror(Z, 180°)
-   на правой стороне]; угол Spin уже проинтегрирован в субстепах физики (tick только читает)
+   (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Spin(Y) x Camber(X)
+   [x Mirror(Z, 180°) на правой стороне]; угол Spin уже проинтегрирован в физическом тике
+   (tick только читает); здесь же DrawDebugTelemetry колеса (DrawDebug - только game thread)
 ```
 
 ### Потоковый контракт (не нарушать)
 
 | Этап | Поток | Что делает |
 |---|---|---|
-| Свипы, торкоманды, RPM/КПП | Game thread (`Tick`) | Кэш контактов + команды на кадр |
-| Силы пружины/шины, интеграция ω | Physics thread (`CustomPhysics`, субстеп) | Только чтение кэша, `AddForceAtPosition` по текущему трансформу шасси |
-| Визуал колеса | Game thread (`TickComponent`, `TG_PostPhysics`) | Только трансформ `TireMesh` |
+| Ввод, сглаживание руля, reverse-as-brake, камеры | Game thread (`Tick`) | Снимок команд под `FCriticalSection` |
+| Рулевая раздача, RPM/КПП, свипы, силы подвески/шин, интеграция ω | Physics thread (`AsyncPhysicsTickActor`, фиксированные 60 Гц) | Чистый Physics-Thread API: `FSingleParticlePhysicsProxy::GetPhysicsThreadAPI()` -> `Chaos::FRigidBodyHandle_Internal` (`X/R/V/W/M`, `AddForce/AddTorque` в кг·см/с²), свип `FPhysicsInterface::GeomSweepSingle`; БЕЗ `FPhysicsCommand::ExecuteRead/Write` |
+| Визуал колеса + ВСЯ DrawDebug-телеметрия | Game thread (`TickComponent` TG_PostPhysics, `Tick`) | Только трансформ `TireMesh` и DrawDebug* |
+
+Правила physics thread: никаких UObject-геттеров GT (`GetBodyInstance`, `GetOwner()` и т.п. —
+только кэш `FPhysicsActorHandle`/массы/raw-указателей, снятый в `BeginPlay`), никакого DrawDebug,
+никакого ленивого `NewObject` (конфиги прогреваются `PrimeConfigs()`/`CacheChassisLocalGeometry()`
+на game thread). Тело шасси — ТОЛЬКО через чистый Physics-Thread API:
+`Proxy->GetPhysicsThreadAPI()` -> `Chaos::FRigidBodyHandle_Internal` (`X/R/V/W/M` + `AddForce/
+AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·CenterOfMass()`).
+`FPhysicsCommand::ExecuteRead/Write` ЗАПРЕЩЕНЫ: это GT-only обёртки — на physics thread дают
+`Ensure condition failed: IsInGameThreadContext()` и читают позу кузова с лагом 1-2 тика
+(фазовый сдвиг якорей контактов -> раскачка пружин).
 
 ---
 
@@ -95,12 +108,16 @@ TG_PostPhysics (game thread)
 ### 3.1 `AVehiclePawn`
 
 Корень: `Chassis` (UStaticMeshComponent, `SimulatePhysics = true`, профиль `"Vehicle"`).
+В конструкторе: `SetAsyncPhysicsTickEnabled(true)` — включение нативного async-физического тика.
 В `BeginPlay`: масс-оверрайд + `COMNudge`, автопоиск осей (сортировка по локальному X,
 спереди назад), расчёт рулевой геометрии: якорь центра поворота (самая задняя невертуемая
 ось; если рулятся все — на полспана позади задней рулевой) и пер-осная эффективная база =
 расстояние оси до якоря (`WheelBaseCm` = база передней рулевой оси до якоря),
-регистрация `AddCustomPhysics`, `Powertrain->Initialize(drivenAxles)`.
-Плюс: сглаживание руля, раздача тормозов, две камеры (Chase / Wheel close-up, клавиша C),
+`Powertrain->Initialize + PrimeConfigs` (прогрев конфигов на GT), кэш `FPhysicsActorHandle`
+шасси + реальной массы и раздача контекста осям/колёсам (`SetChassisPhysicsContext`).
+`AsyncPhysicsTickActor` (physics thread): снимок команд под `FCriticalSection` → рулевая
+раздача → powertrain → тормоза → `SimulateAxle` всех осей (см. п. 2).
+Плюс: сглаживание руля и reverse-as-brake на GT, две камеры (Chase / Wheel close-up, клавиша C),
 `AutoPossessPlayer = Player0`, runtime-фолбэк инпута без ассетов.
 
 | UPROPERTY | Дефолт | Что настроить в BP |
@@ -120,7 +137,9 @@ TG_PostPhysics (game thread)
 
 ### 3.2 `UVehiclePowertrainComponent`
 
-«Мозг» трансмиссии на game thread (собственного тика нет — вызывается пешкой):
+«Мозг» трансмиссии на **physics thread** (`UpdatePowertrain(dt)` вызывается из
+`AsyncPhysicsTickActor` с фиксированным dt; конфиги прогреваются на GT в `PrimeConfigs()`,
+DrawDebug-телеметрия — только из GT-тика пешки):
 RPM выводится из средней угловой скорости ведущих колёс (`omega × КПП × главная × LOW`,
 `FInterpTo`, clamp Idle..Max) → момент из `TorqueCurve` (fallback — синус-арка 150..300 Н·м)
 → авто-КПП (R/1..N, ShiftUp/Down RPM, cooldown; реверс только при WheelRPM < 60)
@@ -171,8 +190,12 @@ RPM выводится из средней угловой скорости ве�
 
 ### 3.4 `UVehicleWheelComponent`
 
-Свип вместо рейкаста (`SweepSingleByChannel`, Sphere/Capsule) → кэш контакта.
-В субстепе: Hooke `F = −k·x − c·v` + bump-stop (только толкает, ≥ 0),
+Свип вместо рейкаста (`FPhysicsInterface::GeomSweepSingle` на physics thread, Sphere/Capsule)
+→ кэш контакта против ПОЗЫ ТЕКУЩЕГО async-тика.
+В физическом тике (фиксированные 60 Гц, после свипа по текущей позе): Hooke
+`F = −k·x − c·v` + bump-stop (только толкает, ≥ 0) с неявным знаменателем устойчивости
+`Denominator = 1 + (c·dt + k·dt²) / (m·100)` (при dt = 1/60 с и дефолтном тюнинге ≈ 1.0002 —
+страховка от агрессивных пружин/демпферов),
 продольная сила (drive − brake − rolling resistance) с клампом по кругу трения
 `SurfaceFriction × NormalLoad` (friction из `UPhysicalMaterial` под пятном контакта).
 Рабочий тормоз проходит мини-ABS: кламп до `BrakeABSGripUsage × μ × Load × R`, пока колесо
@@ -191,39 +214,35 @@ RPM выводится из средней угловой скорости ве�
 `Transverse` — поперёк кузова (Y; «+» = шарнир со стороны центральной линии, «−» = наружу;
 внутреннее направление зеркалится автоматически: +Y на левом, −Y на правом колесе)
 + camber при сжатии;
-угол спина интегрируется В СУБСТЕПЕ (physics thread), тик только читает;
+угол спина интегрируется В ФИЗИЧЕСКОМ ТИКЕ (physics thread), тик только читает;
 правая сторона получает разворот меша на 180° вокруг вертикали (`bMirrorRightTireMesh` на оси;
 зеркальный кватернион — **внутренний** множитель после Steer x Spin x Camber, так что
 направление вращения и крен остаются идентичными левой стороне).
 
-Защита от «взрыва» физики (Alt+Tab / пауза / низкий FPS, четыре уровня):
+Защита от «взрыва» физики при async-тике (пауза/Alt+Tab/низкий FPS более НЕ растягивают шаг
+солвера — dt всегда 1/60 c; остались три уровня страховки):
 
-1. **Физика и субстепинг настраиваются кодом** (`rover.cpp`, `FROVERGameModule::StartupModule`,
-   до создания любых PIE-миров): CDO `UPhysicsSettings` → `bSubstepping = true`,
-   `MaxSubstepDeltaTime <= 1/60 c`, `MaxSubsteps >= 16`, `MaxPhysicsDeltaTime <= 1/30 c`
-   (кэп кадрового физ.шага: без него фоновый кадр длиной 0.3–1 c продвигает солвер на весь
-   кадр — субстепы упираются в `MaxSubsteps` и растут за окно устойчивости, а свипы контактов
-   устаревают на ту же величину; устаревшие якоря + антироллбар = петля раскачки с переворотом).
-2. **dt-клампы устойчивости в `Wheel::SimulateSuspension`**: сырой dt субстепа идёт вниз
-   от `CustomPhysics`; `SafeDt = clamp(dt, 1/240, 1/30)` — только для деления скорости сжатия,
-   клампы считают от СЫРОГО dt: `c_eff <= 0.9·2·m/(100·dt)`, бюджет `k_пружина+bump <=
-   max(m·(1.8/dt)²/100, k_floor)` (m = доля массы шасси на колесо,
+1. **Нативный async physics tick** (Project Settings → Tick Physics Async = True,
+   Async Fixed Time Step Size = 0.016667, Substepping = False): `AVehiclePawn::AsyncPhysicsTickActor`
+   получает СТРОГО фиксированный dt — старые гварды фоновых кадров (устаревшие якоря контактов,
+   `bBackgroundFrame`) не нужны: свип выполняется в том же тике, что и силы, по той же позе.
+2. **dt-клампы устойчивости в `Wheel::SimulateSuspension`** (страховка на случай нестандартного
+   шага): `SafeDt = clamp(dt, 1/240, 1/30)`; `c_eff <= 0.9·2·m/(100·dt)`, бюджет
+   `k_пружина+bump <= max(m·(1.8/dt)²/100, k_floor)` (m = доля массы шасси на колесо,
    `Axle::SetSprungMassPerWheelKg`). **`k_floor = 2·m·g/Travel`** — пружина не смягчается ниже
    статически необходимой, иначе шасси проседает на землю и коллизия начинает бороться
-   с подвеской (раскачка/переворот на троттлящихся кадрах). При dt ≤ 1/60 c клампы — no-op.
-   Тормозной момент не переламывает знак omega за субстеп.
-3. **Guard фоновых кадров** (`VehiclePawn::Tick`): `DeltaSeconds > 0.1` → `bBackgroundFrame` →
-   `CustomPhysics` обнуляет скорость сжатия на весь кадр (`ResetDamperState`), чтобы устаревшие
-   якоря контактов не вкинули фантомные скорости. Кадр с субстеп-dt `> 0.1 c` или ~0 — то же.
-4. **Жесткий потолок вертикальной силы одного колеса** (пружина + демпфер + бамп-стоп):
+   с подвеской. При dt = 1/60 c клампы — no-op. Тормозной момент не переламывает знак omega за тик.
+   Плюс неявный знаменатель `1 + (c·dt + k·dt²)/(m·100)` на силу стойки.
+3. **Потолок вертикальной силы одного колеса** (пружина + демпфер + бамп-стоп):
    3.5 g доли массы шасси = `3.5 * ChassisMassKg * 980 / TotalWheels` (нативные кг·см/с²;
    кэш `Axle::HardVerticalForceCapN`, `ComputeHardForceCap` на BeginPlay) — в `SimulateAxle`
    `min` с настраиваемым `MaxSuspensionForceN`; тем же потолком ограничена и сила
    AxleDependency-связи (антироллбар / балка).
 
-Телеметрия частоты физики: раз в секунду `LogTemp: Warning: [ROVER] phys: frameDt=... substeps=...
-dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина о том, какие dt солвер
-реально скармливает подвеске на фоновых кадрах.
+Телеметрия частоты физики: раз в секунду `LogTemp: Warning: [ROVER] phys: frameDt=... asyncTicks=...
+dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина о фиксированном шаге
+(asyncTicks ≈ 60 и dt == 0.0167 константа = здоровый async-тик; отклонения — проблема конфига,
+а не привязки к FPS).
 
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|

@@ -3,6 +3,7 @@
 #include "VehiclePawn.h"
 #include "VehicleAxleComponent.h"
 #include "VehicleConfigData.h"
+#include "VehiclePhysicsThread.h"
 #include "VehiclePowertrainComponent.h"
 #include "VehicleWheelComponent.h"
 
@@ -36,26 +37,23 @@ constexpr float GamepadLookDegPerS = 120.f;
 // COM markers and telemetry stay visible through the chassis and terrain.
 constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 
-// Alt+Tab / pause guard for the custom physics substep: frames beyond 0.1 s (pause, window
-// focus loss, debugger break) or ~zero zero the wheel damper velocity for that frame
-// (previous compression := current compression). The RAW substep delta is forwarded to the
-// axles: they clamp it internally for the velocity math, and the wheels derive their dt-aware
-// spring / damper stability clamps from the REAL solver step. Solver substepping itself is
-// forced ON in FROVERGameModule::StartupModule (substeps <= 1/60 s), which keeps the raw
-// delta inside the numerically stable window of the suspension.
-// Diagnostics: paths/logs of the physics frame rate (1 Hz flush), plus the background-frame
-// guard threshold: a game-thread delta above this means the whole physics frame runs against
-// one set of contact anchors (stale by the full delta).
-constexpr float BackgroundFrameDeltaTime = 0.1f;
-// Pathological substep guard: deltas beyond this (or ~zero) zero the wheel damper velocity for
-// that frame (previous compression := current compression).
-constexpr float PathologicalSubstepDeltaTime = 0.1f;
+// The ENTIRE vehicle simulation runs inside AVehiclePawn::AsyncPhysicsTickActor with the FIXED
+// async step from Project Settings (Tick Physics Async = true, Async Fixed Time Step Size =
+// 0.016667 s): DeltaTime is identical on every tick, so the explicit spring / damper math always
+// integrates inside its numerically stable window no matter what the render frame rate does.
+// Pause / Alt+Tab can no longer stretch a solver step - the async tick keeps firing at 60 Hz.
 } // namespace
 
 AVehiclePawn::AVehiclePawn()
 {
 	PrimaryActorTick.bCanEverTick = true;
-	PrimaryActorTick.TickGroup = TG_PrePhysics; // sweeps + forces are queued before each physics tick
+	PrimaryActorTick.TickGroup = TG_PrePhysics; // game thread: input smoothing, camera, debug only
+
+	// The vehicle simulation lives on the physics thread: enable the native async physics tick
+	// (bAsyncPhysicsTickEnabled is a protected AActor bitfield - the documented pattern is to set
+	// it in the constructor). DeltaTime inside AsyncPhysicsTickActor is the fixed
+	// "Async Fixed Time Step Size" (1/60 s), fully decoupled from the render frame rate.
+	bAsyncPhysicsTickEnabled = true;
 
 	// Chassis root with physics simulation enabled.
 	Chassis = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Chassis"));
@@ -63,7 +61,7 @@ AVehiclePawn::AVehiclePawn()
 	Chassis->SetCollisionProfileName(TEXT("Vehicle"));
 	Chassis->SetSimulatePhysics(true);
 
-	// Powertrain component (game thread brain of the drivetrain).
+	// Powertrain component (advanced on the PHYSICS thread from AsyncPhysicsTickActor).
 	Powertrain = CreateDefaultSubobject<UVehiclePowertrainComponent>(TEXT("Powertrain"));
 
 	// 3rd person chase rig.
@@ -98,8 +96,8 @@ void AVehiclePawn::BeginPlay()
 	Super::BeginPlay();
 
 	// Chassis body tuning: collision + physics on, CCD, sleeping disabled, mass override and a
-	// lowered center of mass for stability. A sleeping body stops receiving the custom physics
-	// substep callback (and ignores AddCustomPhysics), which would kill the springs.
+	// lowered center of mass for stability. A sleeping body would ignore the async physics tick
+	// forces (and the suspension could never hold it up), so the sleep threshold stays at zero.
 	if (Chassis)
 	{
 		Chassis->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -111,8 +109,8 @@ void AVehiclePawn::BeginPlay()
 			ChassisBody->SetMassOverride(ChassisMassKg, true);
 			ChassisBody->COMNudge = CenterOfMassOffset; // COMNudge is a member vector, not a function
 			ChassisBody->UpdateMassProperties();
+			Chassis->WakeRigidBody();
 		}
-		Chassis->WakeRigidBody();
 	}
 
 	// Axles: auto-discover, sort front-to-back by local X, compute the wheelbase.
@@ -136,7 +134,9 @@ void AVehiclePawn::BeginPlay()
 		}
 	}
 
-	// Wire the driven axles into the powertrain (center differential consumers).
+	// Wire the driven axles into the powertrain (center differential consumers) and resolve the
+	// engine / transmission configs ON THE GAME THREAD: the physics thread reads them later, and
+	// the lazy NewObject fallback must never run there.
 	if (Powertrain)
 	{
 		TArray<UVehicleAxleComponent*> DrivenAxles;
@@ -148,76 +148,64 @@ void AVehiclePawn::BeginPlay()
 			}
 		}
 		Powertrain->Initialize(DrivenAxles);
+		Powertrain->PrimeConfigs();
 	}
 	SetTelemetryEnabled(bShowDebugTelemetry);
 
-	// Custom physics sub-stepping: FCalculateCustomPhysics bound to BodyInstance->AddCustomPhysics.
-	if (Chassis && Chassis->GetBodyInstance())
+	// Physics-thread context: cache the chassis FPhysicsActorHandle and the REAL body mass once,
+	// so AsyncPhysicsTickActor never calls game-thread-only UObject getters mid-simulation, and
+	// push the context (handle + mass fallback) into every wheel.
+	if (Chassis)
 	{
-		OnCalculateCustomPhysics.BindUObject(this, &AVehiclePawn::CustomPhysics);
-		Chassis->GetBodyInstance()->AddCustomPhysics(OnCalculateCustomPhysics);
+		if (const FBodyInstance* ChassisBody = Chassis->GetBodyInstance())
+		{
+			ChassisPhysicsActorHandle = ChassisBody->GetPhysicsActorHandle();
+			CachedChassisMassKg = ChassisBody->GetBodyMass();
+		}
+	}
+	for (UVehicleAxleComponent* Axle : Axles)
+	{
+		if (Axle)
+		{
+			Axle->SetChassisPhysicsContext(ChassisPhysicsActorHandle, CachedChassisMassKg);
+		}
 	}
 
-	// Diagnostics (ROVER): one-shot health snapshot of the suspension physics pipeline.
-	// Solver substepping is forced ON in FROVERGameModule::StartupModule (substeps <= 1/60 s);
-	// if "[ROVER] CustomPhysics running" never appears in the log, the delegate is not firing.
+	// Diagnostics (ROVER): one-shot health snapshot of the async physics pipeline.
+	// Async physics is configured in Project Settings: Tick Physics Async = true,
+	// Async Fixed Time Step Size = 0.016667. If "[ROVER] AsyncPhysicsTickActor running" never
+	// appears in the log, the async tick is not firing (check the physics settings).
 	const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
 	UE_LOG(LogTemp, Warning,
-		   TEXT("[ROVER] BeginPlay: axles=%d massOverride=%.1fkg body=%s substepping=%d maxSubsteps=%d maxSubDt=%.4f maxPhysDt=%.4f"),
+		   TEXT("[ROVER] BeginPlay: axles=%d massOverride=%.1fkg body=%s asyncTick=%d fixedDt=%.6f "
+				"chassisHandle=%s substepping=%d"),
 		   Axles.Num(), ChassisMassKg,
 		   (Chassis && Chassis->GetBodyInstance() != nullptr) ? TEXT("ok") : TEXT("NULL"),
-		   PhysSettings->bSubstepping ? 1 : 0, PhysSettings->MaxSubsteps,
-		   PhysSettings->MaxSubstepDeltaTime, PhysSettings->MaxPhysicsDeltaTime);
+		   bAsyncPhysicsTickEnabled ? 1 : 0,
+		   PhysSettings->AsyncFixedTimeStepSize,
+		   ChassisPhysicsActorHandle ? TEXT("ok") : TEXT("NULL"),
+		   PhysSettings->bSubstepping ? 1 : 0);
 }
 
 void AVehiclePawn::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 
-	// The rover is held ONLY by suspension forces (the wheels are visual, they have no physics
-	// contacts). A sleeping chassis ignores the substep callback and a recreated physics state
-	// drops the registration silently, so keep the body awake and re-register the delegate every
-	// frame. Re-registering the already-bound delegate is idempotent (one delegate per body).
-	if (Chassis && Chassis->IsSimulatingPhysics())
-	{
-		Chassis->WakeRigidBody();
-		if (FBodyInstance* ChassisBody = Chassis->GetBodyInstance())
-		{
-			ChassisBody->AddCustomPhysics(OnCalculateCustomPhysics);
-		}
-		if (!bLoggedSleepWake)
-		{
-			bLoggedSleepWake = true;
-			UE_LOG(LogTemp, Warning, TEXT("[ROVER] Chassis kept awake + custom physics re-registered every tick"));
-		}
-	}
-
-	// Background / throttled-frame guard: a huge game-thread delta means the whole physics frame
-	// will run against one set of contact anchors (stale by the full delta). Zero the wheel damper
-	// velocity for that frame so the stale anchors cannot inject phantom compression rates
-	// (CustomPhysics consumes the flag on its first substep).
-	if (DeltaSeconds > BackgroundFrameDeltaTime)
-	{
-		bBackgroundFrame = true;
-	}
-
-	// Game thread pipeline: steering -> driving inputs -> contact sweeps -> powertrain -> camera.
+	// Game thread pipeline: steering smoothing -> control snapshot -> camera -> debug draws.
+	// NO simulation work here: sweeps, suspension/tire forces and the powertrain all run inside
+	// AsyncPhysicsTickActor on the physics thread at the fixed async step, fully decoupled from
+	// this frame rate (Alt+Tab / throttled frames cannot stretch a physics step anymore).
 	UpdateSteering(DeltaSeconds);
-	UpdateDrivingInputs(DeltaSeconds);
-	UpdateSuspensionSweeps();
-	if (Powertrain)
-	{
-		Powertrain->UpdatePowertrain(DeltaSeconds);
-	}
+	PublishControlCommands();
 	UpdateCameraOrbit(DeltaSeconds);
 
-	// Physics-rate diagnostics flush (1 Hz): the ground truth about what deltas the solver
-	// actually feeds the suspension on throttled / background frames.
+	// Async-tick diagnostics flush (1 Hz): the ground truth about the fixed step the physics
+	// thread actually feeds the suspension.
 	DiagnosticFlushTimer += DeltaSeconds;
 	if (DiagnosticFlushTimer >= 1.0f)
 	{
 		DiagnosticFlushTimer = 0.0f;
-		if (DiagnosticSubstepCount > 0)
+		if (DiagnosticAsyncTickCount > 0)
 		{
 			int32 GroundedWheels = 0;
 			float MaxLoadN = 0.0f;
@@ -241,14 +229,19 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 				? Chassis->GetBodyInstance()->GetUnrealWorldAngularVelocityInRadians().Size()
 				: 0.0f;
 			const float ChassisZ = Chassis ? Chassis->GetComponentLocation().Z : 0.0f;
-			UE_LOG(LogTemp, Warning,
-				   TEXT("[ROVER] phys: frameDt=%.3f substeps=%d dt=%.4f..%.4f speed=%.1fkm/h omega=%.2frad/s grounded=%d/%d maxLoad=%.0fN Z=%.0fcm"),
-				   DeltaSeconds, DiagnosticSubstepCount, DiagnosticMinSubstepDt, DiagnosticMaxSubstepDt,
-				   GetSpeedKmh(), OmegaRadPerS, GroundedWheels, Axles.Num() * 2, MaxLoadN, ChassisZ);
+			// F3-gated 1 Hz telemetry: keep the default Output Log clean. Display (not Warning)
+			// so the periodic line never renders in the yellow warning color.
+			if (bShowDebugTelemetry)
+			{
+				UE_LOG(LogTemp, Display,
+					   TEXT("[ROVER] phys: frameDt=%.3f asyncTicks=%d dt=%.4f..%.4f speed=%.1fkm/h omega=%.2frad/s grounded=%d/%d maxLoad=%.0fN Z=%.0fcm"),
+					   DeltaSeconds, DiagnosticAsyncTickCount, DiagnosticMinTickDt, DiagnosticMaxTickDt,
+					   GetSpeedKmh(), OmegaRadPerS, GroundedWheels, Axles.Num() * 2, MaxLoadN, ChassisZ);
+			}
 		}
-		DiagnosticSubstepCount = 0;
-		DiagnosticMinSubstepDt = TNumericLimits<float>::Max();
-		DiagnosticMaxSubstepDt = 0.0f;
+		DiagnosticAsyncTickCount = 0;
+		DiagnosticMinTickDt = TNumericLimits<float>::Max();
+		DiagnosticMaxTickDt = 0.0f;
 	}
 
 	DrawPawnTelemetry();
@@ -301,53 +294,137 @@ void AVehiclePawn::SetTelemetryEnabled(bool bEnabled)
 }
 
 // ---------------------------------------------------------------------------
-// Custom physics sub-stepping (physics thread)
+// Native async physics tick (physics thread, fixed step) + control snapshot
 // ---------------------------------------------------------------------------
 
-void AVehiclePawn::CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody)
+void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 {
 	// Physics thread: no DrawDebug / AddOnScreenDebugMessage or other render-thread work here,
-	// only the axle simulation. Diagnostics: must fire every substep; if this never logs, the
-	// delegate is not firing.
-	if (!bLoggedFirstCustomPhysics)
+	// only the vehicle simulation. DeltaTime is the fixed async step (0.016667 s with the project
+	// settings); SimTime is the accumulated solver time.
+	if (!ChassisPhysicsActorHandle)
 	{
-		bLoggedFirstCustomPhysics = true;
-		UE_LOG(LogTemp, Warning, TEXT("[ROVER] CustomPhysics running: first substep dt=%.4f"), DeltaTime);
-	}
-	if (!ChassisBody)
-	{
-		return;
+		return; // no cached chassis body yet (BeginPlay has not run)
 	}
 
-	// Diagnostics: accumulate the REAL solver deltas on the physics thread; Tick() flushes the
-	// totals once per second. This is the ground truth for throttled / background frames.
-	++DiagnosticSubstepCount;
-	DiagnosticMinSubstepDt = FMath::Min(DiagnosticMinSubstepDt, DeltaTime);
-	DiagnosticMaxSubstepDt = FMath::Max(DiagnosticMaxSubstepDt, DeltaTime);
+	// PHYSICS THREAD body access: resolve the LIVE solver body from the cached proxy. This is
+	// the only sanctioned accessor on this thread: GetPhysicsThreadAPI() returns the
+	// Chaos::FRigidBodyHandle_Internal whose X()/R()/V()/W()/M() are the CURRENT solver state
+	// and whose AddForce/AddTorque accumulate into the substep being integrated. The old
+	// FPhysicsCommand::ExecuteRead/ExecuteWrite path routed through the game-thread API:
+	// "Ensure condition failed: IsInGameThreadContext()" off the game thread + a stale 1-2 tick
+	// old pose read that fed the springs a phase-shifted anchor (pumping).
+	Chaos::FRigidBodyHandle_Internal* ChassisPTBody = ChassisPhysicsActorHandle->GetPhysicsThreadAPI();
+	if (!ChassisPTBody)
+	{
+		return; // solver-side handle already gone (body unregistered)
+	}
 
-	// Alt+Tab / pause guard: a frame after window focus loss (or a debugger break) arrives with a
-	// huge substep delta. On a pathological frame (dt > 0.1 s or ~zero) zero the damper velocity
-	// for that frame: previous compression := current compression, so no phantom impulse is
-	// injected. The RAW delta is forwarded: each level clamps it internally for the velocity
-	// math, and the wheels apply their dt-aware spring / damper stability clamps against the
-	// REAL solver step (the numerical limits depend on the actual integration step, not on a
-	// clamped value). SimulateAxle repeats the pathological guard as defense in depth.
-	const bool bResetDamperThisFrame =
-		bBackgroundFrame || DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
-	bBackgroundFrame = false;
+	// One-shot pipeline health log: proves the physics-thread body reads are live (CoM position
+	// and velocity come straight from the solver state of this very tick).
+	if (!bLoggedFirstAsyncTick)
+	{
+		bLoggedFirstAsyncTick = true;
+		const FVector PTCoMWorld = RoverPhysicsThread::GetCoMWorldPosition(ChassisPTBody);
+		const FVector PTVelocity = RoverPhysicsThread::ToVector(ChassisPTBody->V());
+		UE_LOG(LogTemp, Warning,
+			   TEXT("[ROVER] AsyncPhysicsTickActor running: first fixed dt=%.6f PT CoM=%s PT V=%s"), DeltaTime,
+			   *PTCoMWorld.ToString(), *PTVelocity.ToString());
+	}
 
-	// Every axle runs its wheels (spring/damper/tire) + coupling + diff lock with the raw dt.
+	// Diagnostics: accumulate the fixed async deltas on the physics thread; Tick() flushes the
+	// totals once per second. A healthy session shows asyncTicks ~= 60 and dt == 0.0167 constant.
+	++DiagnosticAsyncTickCount;
+	DiagnosticMinTickDt = FMath::Min(DiagnosticMinTickDt, DeltaTime);
+	DiagnosticMaxTickDt = FMath::Max(DiagnosticMaxTickDt, DeltaTime);
+
+	// Swap out the latest control snapshot (four PODs under one light critical section per tick).
+	FVehicleControlCommand Command;
+	{
+		FScopeLock ControlLock(&ControlCommandCriticalSection);
+		Command = PendingControlCommand;
+	}
+
+	// 1) Synchronized multi-axle steering on the physics thread: every steerable axle scales the
+	//    SAME normalized command by its OWN MaxSteerAngleDeg (all steerable axles ramp to full
+	//    lock simultaneously) with its own effective wheelbase for the Ackermann split. The
+	//    smoothing itself ran on the game thread in UpdateSteering.
+	for (int32 Index = 0; Index < Axles.Num(); ++Index)
+	{
+		UVehicleAxleComponent* Axle = Axles[Index];
+		if (!Axle || !Axle->IsSteerable())
+		{
+			continue;
+		}
+
+		const float EffectiveWheelBaseCm =
+			(SteerAnchorDistanceCm.IsValidIndex(Index) && SteerAnchorDistanceCm[Index] > KINDA_SMALL_NUMBER)
+				? SteerAnchorDistanceCm[Index]
+				: WheelBaseCm;
+		Axle->SetSteerAngleNormalized(Command.SteerNormalized, EffectiveWheelBaseCm);
+	}
+
+	// 2) Powertrain advance on the physics thread: throttle smoothing -> gearing -> engine RPM ->
+	//    torque split. Reads the wheel spin states this same thread just wrote (consistent), no
+	//    game-thread-only UObject access (configs were primed on the game thread in BeginPlay).
+	if (Powertrain)
+	{
+		Powertrain->SetThrottle(Command.ThrottleCommand);
+		Powertrain->UpdatePowertrain(DeltaTime);
+	}
+
+	// 3) Brake channels, kept SEPARATE on purpose: the service brake goes through the wheel's ABS
+	//    cap (wheels keep rolling with the ground while braking), while the auto hold (engaged by
+	//    the powertrain during the R <-> D shift delay) and the parking brake bypass the cap -
+	//    they lock the wheels by design.
+	const float AutoHoldTorque = (Powertrain && Powertrain->IsAutoBrakeHoldActive()) ? AutoBrakeHoldTorqueNm : 0.f;
+	const float ServiceTorque = Command.BrakeCommand * ServiceBrakeTorqueNm;
+	const float ParkingTorque = Command.bHandbrake ? HandbrakeTorqueNm : 0.f;
+
+	// 4) Simulate every axle with the fixed delta: per-wheel sweep (FPhysicsInterface::
+	//    GeomSweepSingle from the solver pose), spring / damper / bump-stop force at the strut
+	//    hardpoint, tire friction forces at the contact patch - all accumulated straight into
+	//    ChassisPTBody (AddForce / AddTorque) - plus the AxleDependency coupling and the
+	//    inter-wheel diff lock.
 	for (UVehicleAxleComponent* Axle : Axles)
 	{
 		if (Axle)
 		{
-			if (bResetDamperThisFrame)
-			{
-				Axle->ResetDamperState();
-			}
-			Axle->SimulateAxle(DeltaTime, ChassisBody);
+			Axle->SetBrakeTorque(ServiceTorque);
+			Axle->SetHandbrakeTorque(AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
+			Axle->SimulateAxle(DeltaTime, ChassisPTBody);
 		}
 	}
+}
+
+void AVehiclePawn::PublishControlCommands()
+{
+	// Arcade brake/reverse routing (game thread): a throttle request against the direction of
+	// travel acts as a service brake until the rover is slow enough, then becomes a reverse gear
+	// request (the gearbox shifts R <-> D around a standstill through DirectionShiftDelay on the
+	// physics thread). Without this, S only produces a weak engine brake while driving forward.
+	float ThrottleCommand = ThrottleInput;
+	float BrakeCommand = BrakeInput;
+	if (bReverseAsBrake && Chassis && FMath::Abs(ThrottleCommand) > KINDA_SMALL_NUMBER)
+	{
+		const float ForwardSpeedCmS =
+			FVector::DotProduct(Chassis->GetPhysicsLinearVelocity(), Chassis->GetForwardVector());
+		const float StopSpeedCmS = ReverseEngageSpeedKmh / 0.036f; // km/h -> cm/s
+		const bool bRequestingReverse = ThrottleCommand < 0.f && ForwardSpeedCmS > StopSpeedCmS;
+		const bool bRequestingForward = ThrottleCommand > 0.f && ForwardSpeedCmS < -StopSpeedCmS;
+		if (bRequestingReverse || bRequestingForward)
+		{
+			BrakeCommand = FMath::Max(BrakeCommand, FMath::Abs(ThrottleCommand));
+			ThrottleCommand = 0.f; // no drive torque while braking against the motion
+		}
+	}
+
+	// Publish the per-tick commands to the physics thread (single writer, PODs only).
+	FScopeLock ControlLock(&ControlCommandCriticalSection);
+	PendingControlCommand.ThrottleCommand = ThrottleCommand;
+	PendingControlCommand.BrakeCommand = BrakeCommand;
+	PendingControlCommand.SteerNormalized = SteeringInput;
+	PendingControlCommand.bHandbrake = bHandbrakeActive;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,93 +534,15 @@ void AVehiclePawn::ComputeWheelBase()
 
 void AVehiclePawn::UpdateSteering(float DeltaSeconds)
 {
-	// Smooth the steering angle toward the raw input (axles clamp to their own limits).
+	// Smooth the steering angle toward the raw input (axles clamp to their own limits). The
+	// normalized result is published to the physics thread in PublishControlCommands; the
+	// per-axle Ackermann distribution itself runs inside AsyncPhysicsTickActor, so steering,
+	// sweeps and forces always stay in sync within ONE fixed physics step.
 	const float TargetDeg = RawSteeringInput * MaxSteerRequestDeg;
 	const bool bTurningTowardTarget = FMath::Abs(TargetDeg) > FMath::Abs(CurrentSteerAngleDeg);
 	const float RateDegPerS = bTurningTowardTarget ? SteerSpeedDegPerS : SteerReturnSpeedDegPerS;
 	CurrentSteerAngleDeg = FMath::FInterpConstantTo(CurrentSteerAngleDeg, TargetDeg, DeltaSeconds, RateDegPerS);
 	SteeringInput = FMath::Clamp(CurrentSteerAngleDeg / MaxSteerRequestDeg, -1.f, 1.f);
-
-	// Synchronized multi-axle steering: every steerable axle scales the SAME normalized command
-	// (SteeringInput, -1..1 - the ramp progress) by its OWN MaxSteerAngleDeg, so all steerable
-	// axles start, ramp and reach full lock SIMULTANEOUSLY regardless of their individual limits.
-	// The old absolute-command distribution let each axle clamp the command mid-ramp, which made
-	// axles with different MaxSteerAngleDeg hit full lock at different times. Each axle still
-	// gets its own effective wheelbase (distance to the turn-center anchor), so the left/right
-	// Ackermann split stays proportional to the axle's real geometry instead of exploding on the
-	// short steerable-to-steerable span.
-	for (int32 Index = 0; Index < Axles.Num(); ++Index)
-	{
-		UVehicleAxleComponent* Axle = Axles[Index];
-		if (!Axle || !Axle->IsSteerable())
-		{
-			continue;
-		}
-
-		const float EffectiveWheelBaseCm =
-			(SteerAnchorDistanceCm.IsValidIndex(Index) && SteerAnchorDistanceCm[Index] > KINDA_SMALL_NUMBER)
-				? SteerAnchorDistanceCm[Index]
-				: WheelBaseCm;
-		Axle->SetSteerAngleNormalized(SteeringInput, EffectiveWheelBaseCm);
-	}
-}
-
-void AVehiclePawn::UpdateDrivingInputs(float /*DeltaSeconds*/)
-{
-	// Arcade brake/reverse routing: a throttle request against the direction of travel acts as a
-	// service brake until the rover is slow enough, then becomes a reverse gear request (the
-	// gearbox shifts R <-> D around a standstill through DirectionShiftDelay). Without this, S
-	// only produces a weak engine brake while driving forward and the rover barely slows down.
-	float ThrottleCommand = ThrottleInput;
-	float BrakeCommand = BrakeInput;
-	if (bReverseAsBrake && Chassis && FMath::Abs(ThrottleCommand) > KINDA_SMALL_NUMBER)
-	{
-		const float ForwardSpeedCmS =
-			FVector::DotProduct(Chassis->GetPhysicsLinearVelocity(), Chassis->GetForwardVector());
-		const float StopSpeedCmS = ReverseEngageSpeedKmh / 0.036f; // km/h -> cm/s
-		const bool bRequestingReverse = ThrottleCommand < 0.f && ForwardSpeedCmS > StopSpeedCmS;
-		const bool bRequestingForward = ThrottleCommand > 0.f && ForwardSpeedCmS < -StopSpeedCmS;
-		if (bRequestingReverse || bRequestingForward)
-		{
-			BrakeCommand = FMath::Max(BrakeCommand, FMath::Abs(ThrottleCommand));
-			ThrottleCommand = 0.f; // no drive torque while braking against the motion
-		}
-	}
-
-	// Throttle goes through the powertrain (negative = reverse intent).
-	if (Powertrain)
-	{
-		Powertrain->SetThrottle(ThrottleCommand);
-	}
-
-	// Service brakes on every axle; handbrake axles additionally get the parking torque and the
-	// powertrain-driven auto brake hold (R <-> D shift delay at a standstill) adds its clamp.
-	// Channels are kept SEPARATE on purpose: the service brake goes through the wheel's ABS cap
-	// (wheels keep rolling with the ground while braking), while the auto hold and the parking
-	// brake bypass the cap - they lock the wheels by design (holding on a slope, drifting).
-	const float AutoHoldTorque = (Powertrain && Powertrain->IsAutoBrakeHoldActive()) ? AutoBrakeHoldTorqueNm : 0.f;
-	const float ServiceTorque = BrakeCommand * ServiceBrakeTorqueNm;
-	const float ParkingTorque = bHandbrakeActive ? HandbrakeTorqueNm : 0.f;
-	for (UVehicleAxleComponent* Axle : Axles)
-	{
-		if (Axle)
-		{
-			Axle->SetBrakeTorque(ServiceTorque);
-			Axle->SetHandbrakeTorque(AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
-		}
-	}
-}
-
-void AVehiclePawn::UpdateSuspensionSweeps()
-{
-	// Game thread shape sweeps: refresh the contact caches before the physics substeps run.
-	for (UVehicleAxleComponent* Axle : Axles)
-	{
-		if (Axle)
-		{
-			Axle->UpdateSuspensionSweeps();
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -998,7 +997,14 @@ void AVehiclePawn::DrawPawnTelemetry() const
 		if (Axle)
 		{
 			GroundedWheels += Axle->GetGroundedWheelCount();
+			// Per-axle debug line (contact points L/R + steer / dependency / diff lock state).
+			Axle->DrawDebugTelemetry();
 		}
+	}
+	if (Powertrain)
+	{
+		// Powertrain debug string (RPM / gear / range / center diff + auto brake hold flag).
+		Powertrain->DrawDebugTelemetry();
 	}
 
 	FString Summary =

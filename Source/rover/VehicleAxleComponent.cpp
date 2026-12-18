@@ -2,12 +2,12 @@
 
 #include "VehicleAxleComponent.h"
 #include "VehiclePawn.h"
+#include "VehiclePhysicsThread.h"
 #include "VehicleWheelComponent.h"
 
 #include "DrawDebugHelpers.h"
 #include "Engine/Scene.h"
 #include "Engine/World.h"
-#include "PhysicsEngine/BodyInstance.h"
 
 namespace
 {
@@ -231,11 +231,31 @@ void UVehicleAxleComponent::SetMaxSuspensionForceN(float Newtons)
 	TunedMaxSuspensionForceN = Newtons;
 }
 
+void UVehicleAxleComponent::SetChassisPhysicsContext(const FPhysicsActorHandle& InChassisHandle,
+													 float InChassisMassKgFallback)
+{
+	// Game thread (AVehiclePawn::BeginPlay): cache the chassis handle for the physics-thread
+	// coupling forces and push the context into both wheels. CacheChassisLocalGeometry also
+	// refreshes the static chassis-relative geometry and warms the transient wheel config so
+	// the physics thread never runs the lazy NewObject path.
+	ChassisPhysicsActorHandle = InChassisHandle;
+	if (LeftWheel)
+	{
+		LeftWheel->SetChassisPhysicsContext(InChassisHandle, InChassisMassKgFallback);
+		LeftWheel->CacheChassisLocalGeometry();
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetChassisPhysicsContext(InChassisHandle, InChassisMassKgFallback);
+		RightWheel->CacheChassisLocalGeometry();
+	}
+}
+
 void UVehicleAxleComponent::ResetDamperState()
 {
-	// Previous compression := current compression on both wheels: the next suspension substep
-	// computes zero damper velocity, so a frame after a pause / Alt+Tab cannot inject a phantom
-	// impulse. Physics thread only (AVehiclePawn::CustomPhysics / SimulateAxle).
+	// Previous compression := current compression on both wheels: the next suspension tick
+	// computes zero damper velocity, so a pathological delta (pause / Alt+Tab on a setup without
+	// the fixed async step) cannot inject a phantom impulse. Physics thread only (SimulateAxle).
 	if (LeftWheel)
 	{
 		LeftWheel->ResetDamperDelta();
@@ -307,17 +327,20 @@ void UVehicleAxleComponent::SetTelemetryEnabled(bool bEnabled)
 // Pipeline
 // ---------------------------------------------------------------------------
 
-void UVehicleAxleComponent::UpdateSuspensionSweeps()
+void UVehicleAxleComponent::UpdateSuspensionSweeps(Chaos::FRigidBodyHandle_Internal* ChassisPTBody)
 {
+	// PHYSICS THREAD: both wheels sweep against the physics scene (FPhysicsInterface::
+	// GeomSweepSingle, chassis actor ignored) using the solver pose of THIS fixed async tick
+	// (ChassisPTBody->X()/R(), passed down from the pawn). Debug drawing lives on the game
+	// thread (AVehiclePawn::Tick -> DrawDebugTelemetry).
 	if (LeftWheel)
 	{
-		LeftWheel->UpdateSuspensionSweep();
+		LeftWheel->UpdateSuspensionSweep(ChassisPTBody);
 	}
 	if (RightWheel)
 	{
-		RightWheel->UpdateSuspensionSweep();
+		RightWheel->UpdateSuspensionSweep(ChassisPTBody);
 	}
-	DrawDebugTelemetry();
 }
 
 float UVehicleAxleComponent::ComputeEffectiveSuspensionCapN() const
@@ -331,14 +354,19 @@ float UVehicleAxleComponent::ComputeEffectiveSuspensionCapN() const
 	return CapN;
 }
 
-void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody)
+void UVehicleAxleComponent::SimulateAxle(float FixedDeltaTime, Chaos::FRigidBodyHandle_Internal* ChassisPTBody)
 {
-	// Alt+Tab / hitch guard (defense-in-depth duplicate of AVehiclePawn::CustomPhysics): on a
-	// pathological frame (dt > 0.1 s or ~zero) zero the damper velocity so no phantom impulse is
-	// injected; SafeDt below guards the compression-velocity / coupling math.
+	if (!ChassisPTBody)
+	{
+		return; // no live solver body this tick (defense in depth: the wheels guard too)
+	}
+	// The async step is FIXED (1/60 s), so this guard is inert during normal runs - it stays as
+	// defense in depth for exotic setups without the fixed step: on a pathological delta
+	// (dt > 0.1 s or ~zero) zero the damper velocity so no phantom impulse is injected; SafeDt
+	// below guards the compression-velocity / coupling math.
 	const bool bPathologicalDeltaTime =
-		DeltaTime > PathologicalSubstepDeltaTime || DeltaTime <= KINDA_SMALL_NUMBER;
-	const float SafeDt = FMath::Clamp(DeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
+		FixedDeltaTime > PathologicalSubstepDeltaTime || FixedDeltaTime <= KINDA_SMALL_NUMBER;
+	const float SafeDt = FMath::Clamp(FixedDeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
 	if (bPathologicalDeltaTime)
 	{
 		ResetDamperState();
@@ -356,20 +384,21 @@ void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* Chassis
 		RightWheel->MaxSuspensionForceN = EffectiveCapN;
 	}
 
-	// 1) Spring / damper / tire forces of both wheels inside the chassis substep. The wheels get
-	//    the RAW solver delta: they clamp it internally for the compression-velocity math and
-	//    apply their dt-aware spring / damper stability clamps against the REAL solver step.
+	// 1) Fresh suspension sweeps against the CURRENT solver pose, then the spring / damper /
+	//    bump-stop + tire forces of both wheels accumulated straight into the physics-thread
+	//    solver body (pose / velocity / mass reads + AddForce / AddTorque, no GT wrappers).
+	UpdateSuspensionSweeps(ChassisPTBody);
 	if (LeftWheel)
 	{
-		LeftWheel->SimulateSuspension(DeltaTime, ChassisBody);
+		LeftWheel->SimulateSuspension(FixedDeltaTime, ChassisPTBody);
 	}
 	if (RightWheel)
 	{
-		RightWheel->SimulateSuspension(DeltaTime, ChassisBody);
+		RightWheel->SimulateSuspension(FixedDeltaTime, ChassisPTBody);
 	}
 	// 2) AxleDependency force transfer (anti-roll bar / solid axle beam), capped like the
 	//    suspension itself so an extreme articulation spike cannot bypass the ceiling.
-	ApplyCouplingForces(ChassisBody, EffectiveCapN);
+	ApplyCouplingForces(EffectiveCapN, ChassisPTBody);
 	// 3) Inter-wheel differential lock.
 	CoupleWheelSpeeds(SafeDt);
 }
@@ -378,9 +407,10 @@ void UVehicleAxleComponent::SimulateAxle(float DeltaTime, FBodyInstance* Chassis
 // AxleDependency coupling (anti-roll bar / solid beam)
 // ---------------------------------------------------------------------------
 
-void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody, float MaxForcePerWheelN)
+void UVehicleAxleComponent::ApplyCouplingForces(float MaxForcePerWheelN,
+												Chaos::FRigidBodyHandle_Internal* ChassisPTBody)
 {
-	if (!ChassisBody || !LeftWheel || !RightWheel)
+	if (!ChassisPTBody || !LeftWheel || !RightWheel)
 	{
 		return;
 	}
@@ -404,6 +434,8 @@ void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody, floa
 
 	// Force proportional to the left/right compression difference: it loads the more
 	// compressed wheel and unloads the other, resisting roll (net vertical force stays 0).
+	// The +F / -F pair is applied together whenever EITHER wheel is grounded: one wheel leaving
+	// the ground can no longer turn the coupling into a one-sided vertical lift (hidden pump).
 	// Clamped to the same per-wheel vertical ceiling as the suspension itself: the hard cap
 	// keeps an extreme articulation spike from bypassing the numerical-stability limit.
 	const float DeltaCompressionCm = LeftWheel->GetCompressionCm() - RightWheel->GetCompressionCm();
@@ -417,16 +449,21 @@ void UVehicleAxleComponent::ApplyCouplingForces(FBodyInstance* ChassisBody, floa
 		return;
 	}
 
-	const FVector UpWorld = ChassisBody->GetUnrealWorldTransform().TransformVectorNoScale(FVector::UpVector);
-	if (LeftWheel->IsGrounded())
+	// The Up vector comes from the CURRENT solver pose (physics-thread R()), and both transfer
+	// forces (+F at the left contact, -F at the right contact) are accumulated straight into
+	// the solver body of this tick: AddForce at the CoM + torque about the CoM per point
+	// (native kg*cm/s^2). The +F / -F pair keeps the net vertical force at zero - only the
+	// roll-resisting torque survives.
+	const FVector UpWorld = RoverPhysicsThread::ToQuat(ChassisPTBody->R()).RotateVector(FVector::UpVector);
+	if (LeftWheel->IsGrounded() || RightWheel->IsGrounded())
 	{
-		ChassisBody->AddForceAtPosition(UpWorld * (TransferForceN * NewtonsToNative),
-										LeftWheel->GetContactPointWorld());
+		RoverPhysicsThread::AddForceAtPosition(ChassisPTBody, UpWorld * (TransferForceN * NewtonsToNative),
+											   LeftWheel->GetContactPointWorld());
 	}
-	if (RightWheel->IsGrounded())
+	if (LeftWheel->IsGrounded() || RightWheel->IsGrounded())
 	{
-		ChassisBody->AddForceAtPosition(-UpWorld * (TransferForceN * NewtonsToNative),
-										RightWheel->GetContactPointWorld());
+		RoverPhysicsThread::AddForceAtPosition(ChassisPTBody, -UpWorld * (TransferForceN * NewtonsToNative),
+											   RightWheel->GetContactPointWorld());
 	}
 }
 

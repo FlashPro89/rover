@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
 #include "Engine/EngineTypes.h"
+#include "Physics/PhysicsInterfaceDeclares.h"
 #include "VehicleTypes.h"
 #include "VehicleWheelComponent.generated.h"
 
@@ -12,7 +13,13 @@ class UStaticMeshComponent;
 class UStaticMesh;
 class UPhysicalMaterial;
 class UVehicleWheelData;
-struct FBodyInstance;
+class AActor;
+class UWorld;
+
+namespace Chaos
+{
+	class FRigidBodyHandle_Internal;
+}
 
 /**
  * Single wheel of the modular N-axle rover.
@@ -20,8 +27,8 @@ struct FBodyInstance;
  * Responsibilities:
  *  - Shape sweep (Sphere / Capsule) instead of a single line trace to prevent
  *    micro-explosions on curbs, logs and rocks.
- *  - Hooke spring + damper with bump/rebound limits, applied via AddForceAtLocation
- *    inside the chassis physics substep (no physics work on the component tick).
+ *  - Hooke spring + damper with bump/rebound limits, accumulated straight into the solver body
+ *    (Chaos::FRigidBodyHandle_Internal AddForce / AddTorque from the native async physics tick).
  *  - Two-regime tire spin model: STICK (longitudinal demand inside the friction circle) locks
  *    the spin onto the rolling speed, so the tire mesh always matches the ground travel;
  *    SLIDE (saturated circle: mud wheelspin, handbrake lock-up) keeps the surplus slip through
@@ -32,11 +39,18 @@ struct FBodyInstance;
  *  - Physical material query under the contact patch for friction and rolling resistance.
  *
  * Threading contract:
- *  - UpdateSuspensionSweep(): game thread, called once per frame by AVehiclePawn.
- *  - SimulateSuspension(): physics thread, called by AVehiclePawn::CustomPhysics per substep;
- *    the compression is recomputed against the CURRENT chassis body transform
- *    (ChassisBody->GetUnrealWorldTransform()) relative to the cached world contact point.
- *  - UpdateVisualTransform(): game thread (component tick, TG_PostPhysics).
+ *  - CacheChassisLocalGeometry(): game thread, once at BeginPlay (static chassis-relative data)
+ *    plus the physics-thread context (chassis FPhysicsActorHandle, world / owner raw pointers).
+ *  - UpdateSuspensionSweep() + SimulateSuspension(): PHYSICS THREAD, called per fixed async tick
+ *    by AVehiclePawn::AsyncPhysicsTickActor with the LIVE solver body handle
+ *    (Chaos::FRigidBodyHandle_Internal from FSingleParticlePhysicsProxy::GetPhysicsThreadAPI).
+ *    Pose / velocity / mass reads (X/R/V/W/M) and the spring + tire force application
+ *    (AddForce / AddTorque, native kg*cm/s^2) all go through that handle; the shape sweep runs
+ *    against the physics scene (FPhysicsInterface::GeomSweepSingle). No FPhysicsCommand
+ *    wrappers (game-thread-only ensures + stale game-thread pose), no game-thread-only UObject
+ *    getters.
+ *  - UpdateVisualTransform(): game thread (component tick, TG_PostPhysics): tire mesh transform
+ *    + debug telemetry drawing only.
  */
 UCLASS(ClassGroup = (Vehicle), meta = (BlueprintSpawnableComponent))
 class ROVER_API UVehicleWheelComponent : public USceneComponent
@@ -189,19 +203,33 @@ public:
 	// Pipeline
 	// ------------------------------------------------------------------
 
-	/** Game thread: run the shape sweep, refresh the cached contact point / normal / physical material. */
-	void UpdateSuspensionSweep();
+	/** Game thread (BeginPlay, via the axle): cache the STATIC chassis-relative geometry
+	 *  (hardpoint offset, suspension axis, wheel rotation) and the physics-thread context
+	 *  (world / owner raw pointers). Nothing here changes during simulation. */
+	void CacheChassisLocalGeometry();
+
+	/** Physics thread context push from AVehiclePawn::BeginPlay: the cached chassis
+	 *  FPhysicsActorHandle + the chassis mass fallback for the stability clamps. */
+	void SetChassisPhysicsContext(const FPhysicsActorHandle& InChassisHandle, float InChassisMassKgFallback);
 
 	/**
-	 * Physics substep: recompute the suspension length from the CURRENT chassis body transform
-	 * versus the cached world contact point, then apply spring / damper / bump-stop forces and
-	 * longitudinal tire forces, and integrate the wheel spin.
-	 * Receives the RAW solver delta: it is clamped internally for the compression-velocity math
-	 * and used as-is by the dt-aware spring / damper stability clamps (their numerical limits
-	 * depend on the REAL solver step, not on the clamped value).
-	 * Must only be called from AVehiclePawn::CustomPhysics.
+	 * Physics tick (fixed async step): read the CURRENT solver pose (ChassisPTBody->X()/R()),
+	 * run the shape sweep against the physics scene (FPhysicsInterface::GeomSweepSingle,
+	 * ignoring the chassis actor), then recompute the suspension length from that chassis body
+	 * transform versus the world contact point. Must only be called from the physics thread
+	 * (AVehiclePawn::AsyncPhysicsTickActor pipeline).
 	 */
-	void SimulateSuspension(float SolverDeltaTime, FBodyInstance* ChassisBody);
+	void UpdateSuspensionSweep(Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
+
+	/**
+	 * Physics tick, right after UpdateSuspensionSweep(): apply spring / damper / bump-stop
+	 * forces at the strut hardpoint and longitudinal + lateral tire forces at the contact patch
+	 * by accumulating them straight into the solver body (ChassisPTBody->AddForce / AddTorque,
+	 * native kg*cm/s^2 = Newtons * 100), and integrate the wheel spin. Receives the FIXED async
+	 * delta (0.016667 s). Body velocity / mass reads go through the same physics-thread handle
+	 * (V/W/M). Must only be called from the physics thread.
+	 */
+	void SimulateSuspension(float FixedDeltaTime, Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
 
 	/** Post-physics: place the tire mesh on the virtual swing-arm arc with camber / steer / spin.
 	 *  The spin angle itself integrates on the physics thread (SimulateSuspension); DeltaTime is
@@ -222,7 +250,7 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UVehicleWheelData> CachedWheelDefaults = nullptr;
 
-	// Contact data cached on the game thread by UpdateSuspensionSweep().
+	// Contact data cached on the physics thread by UpdateSuspensionSweep().
 	bool bSweepHitCached = false;
 	// Diagnostics: logs the very first sweep result of this wheel.
 	bool bLoggedFirstSweep = false;
@@ -230,11 +258,28 @@ private:
 	FVector CachedImpactNormal = FVector::UpVector;	 // world space contact normal
 	TWeakObjectPtr<UPhysicalMaterial> CachedPhysMaterial;
 
-	// Chassis-relative geometry cached by UpdateSuspensionSweep() and re-applied to the
-	// CURRENT chassis body transform inside the physics substep (thread-safe pipeline).
+	// Chassis-relative geometry cached ONCE on the game thread (CacheChassisLocalGeometry) and
+	// re-applied to the CURRENT chassis pose every async tick (thread-safe pipeline).
 	FVector HardpointOffsetFromChassis = FVector::ZeroVector;
 	FVector SuspensionAxisChassisLocal = FVector(0.f, 0.f, -1.f);
-	FVector WheelForwardChassisLocal = FVector::ForwardVector;
+	FQuat WheelQuatChassisLocal = FQuat::Identity;
+
+	// Physics-thread context, cached on the game thread in BeginPlay so the async tick never
+	// calls game-thread-only UObject getters: the chassis body proxy (the pawn resolves the live
+	// solver handle per tick via GetPhysicsThreadAPI and passes it down), the real chassis mass
+	// (stability-clamp fallback), the owning world (sweep scene) and the owning actor (sweep
+	// ignore filter). Raw pointers are safe to READ from the physics thread for the lifetime of
+	// the vehicle; they are never dereferenced as UObject interfaces.
+	FPhysicsActorHandle ChassisPhysicsActorHandle = nullptr;
+	float ChassisMassKgFallback = 3000.f;
+	UWorld* CachedWorldRaw = nullptr;
+	AActor* CachedOwnerRaw = nullptr;
+
+	// Pose-derived world vectors of the CURRENT async tick (physics thread only, filled by
+	// UpdateSuspensionSweep and consumed by SimulateSuspension on the same thread).
+	FVector HardpointWorldThisTick = FVector::ZeroVector;
+	FVector DownWorldThisTick = FVector(0.f, 0.f, -1.f);
+	FVector ForwardWorldThisTick = FVector::ForwardVector;
 
 	// Damper state: suspension length of the previous substep, cm.
 	float LastSuspensionLengthCm = 0.f;
@@ -280,9 +325,7 @@ private:
 
 	bool bDrawTelemetry = false;
 
-	// Internal steps of the physics substep.
-	void ApplySuspensionForces(float DeltaTime, FBodyInstance* ChassisBody);
-	void ApplyLongitudinalForces(float DeltaTime, FBodyInstance* ChassisBody);
+	// Internal: physical material caching from the sweep hit (physics thread, POD reads only).
 	void CachePhysicalMaterial(UPhysicalMaterial* PhysMaterial);
 	void DrawDebugTelemetry() const;
 };

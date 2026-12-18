@@ -2,6 +2,7 @@
 
 #include "VehicleWheelComponent.h"
 #include "VehicleConfigData.h"
+#include "VehiclePhysicsThread.h"
 
 #include "Components/StaticMeshComponent.h"
 #include "DrawDebugHelpers.h"
@@ -9,7 +10,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
-#include "PhysicsEngine/BodyInstance.h"
+#include "Physics/PhysicsInterfaceCore.h"
 #include "UObject/Class.h"
 
 namespace
@@ -32,14 +33,20 @@ constexpr float StickSlipSnapRadPerS = 3.0f;
 constexpr float StickCouplingRate = 40.0f;
 // Deadzone (cm/s) that smooths the brake direction sign around a standstill.
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
+// Standstill spin killer: with no throttle demand below this surface speed (cm/s) the wheel
+// spin decays exponentially (rate, 1/s) instead of chasing the contact-velocity noise through
+// the STICK snap, so the tires stop sawing the ground on a standing rover.
+constexpr float StandstillSpinKillSpeedCmPerS = 20.0f;
+constexpr float StandstillSpinKillRate = 15.0f;
+
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
 constexpr float MaxDamperVelocityCmPerS = 1000.0f;
 // Compression-velocity guard window: the division for the damper velocity is clamped into
-// ~4 ms .. ~33 ms (pathological frames are already neutralized by the one-shot damper freeze
-// from AVehiclePawn::CustomPhysics / UVehicleAxleComponent::ResetDamperState). The dt-aware
-// stability clamps below use the RAW solver delta instead - their limits depend on the REAL
-// solver step, not on the clamped one.
+// ~4 ms .. ~33 ms (pathological deltas are already neutralized by the one-shot damper freeze
+// from UVehicleAxleComponent::ResetDamperState). The dt-aware
+// stability clamps below use the clamped dt - their limits depend on the integration
+// step, not on an unclamped one.
 constexpr float MinSafeSubstepDeltaTime = 1.0f / 240.0f;
 constexpr float MaxSafeSubstepDeltaTime = 1.0f / 30.0f;
 // Numerical-stability margins of the explicit spring-damper at the CURRENT solver step dt:
@@ -127,6 +134,46 @@ void UVehicleWheelComponent::SetSprungMassPerWheelKg(float Kilograms)
 	SprungMassKgPerWheel = FMath::Max(Kilograms, 0.f);
 }
 
+void UVehicleWheelComponent::SetChassisPhysicsContext(const FPhysicsActorHandle& InChassisHandle,
+													  float InChassisMassKgFallback)
+{
+	// Game thread (BeginPlay): the async tick later reads these PODs without touching UObject
+	// getters. The raw world / owner pointers come from CacheChassisLocalGeometry below.
+	ChassisPhysicsActorHandle = InChassisHandle;
+	if (InChassisMassKgFallback > KINDA_SMALL_NUMBER)
+	{
+		ChassisMassKgFallback = InChassisMassKgFallback;
+	}
+}
+
+void UVehicleWheelComponent::CacheChassisLocalGeometry()
+{
+	// Game thread (BeginPlay): the wheel never moves inside the component hierarchy, so the
+	// chassis-relative hardpoint offset, suspension axis and wheel rotation are STATIC data -
+	// the async tick re-applies them to the current chassis pose with pure math.
+	USceneComponent* Root = GetAttachmentRoot();
+	if (Root)
+	{
+		const FTransform MyTM = GetComponentTransform();
+		const FTransform RootTM = Root->GetComponentTransform();
+		const FQuat ComponentQuat = MyTM.GetRotation();
+		const FVector DownWorld = ComponentQuat.RotateVector(FVector(0.f, 0.f, -1.f));
+
+		HardpointOffsetFromChassis = RootTM.InverseTransformPosition(MyTM.GetLocation());
+		SuspensionAxisChassisLocal = RootTM.InverseTransformVectorNoScale(DownWorld).GetSafeNormal();
+		WheelQuatChassisLocal = RootTM.InverseTransformRotation(ComponentQuat);
+	}
+
+	// Physics-thread sweep context: raw pointers only (read, never dereferenced as UObject
+	// interfaces, on the physics thread).
+	CachedWorldRaw = GetWorld();
+	CachedOwnerRaw = GetOwner();
+
+	// Warm the transient fallback config on the game thread: the physics thread must never run
+	// the lazy NewObject path inside GetEffectiveConfig().
+	EnsureDefaultConfig();
+}
+
 // ---------------------------------------------------------------------------
 // Queries
 // ---------------------------------------------------------------------------
@@ -203,50 +250,51 @@ void UVehicleWheelComponent::CachePhysicalMaterial(UPhysicalMaterial* PhysMateri
 }
 
 // ---------------------------------------------------------------------------
-// Game thread: shape sweep (contact caching)
+// Physics thread: shape sweep against the physics scene (contact caching)
 // ---------------------------------------------------------------------------
 
-void UVehicleWheelComponent::UpdateSuspensionSweep()
+void UVehicleWheelComponent::UpdateSuspensionSweep(Chaos::FRigidBodyHandle_Internal* ChassisPTBody)
 {
-	EnsureDefaultConfig();
+	// PHYSICS THREAD (fixed async tick). The transient fallback config was warmed on the game
+	// thread (CacheChassisLocalGeometry); this thread only ever reads it.
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
-
-	// Safety net: apply the axle-driven tire override if it was not applied at BeginPlay yet.
-	if (TireMesh && TireMeshOverride && TireMesh->GetStaticMesh() != TireMeshOverride)
-	{
-		TireMesh->SetStaticMesh(TireMeshOverride);
-	}
-
-	USceneComponent* Root = GetAttachmentRoot();
-	UWorld* World = GetWorld();
-	if (!Root || !World)
+	if (!ChassisPTBody || !CachedWorldRaw)
 	{
 		return;
 	}
 
-	const FTransform MyTM = GetComponentTransform();
-	const FQuat ComponentQuat = MyTM.GetRotation();
-	const FVector DownWorld = ComponentQuat.RotateVector(FVector(0.f, 0.f, -1.f));
+	// Current chassis pose straight from the SOLVER (physics-thread state of THIS substep, no
+	// FPhysicsCommand wrapper and no stale game-thread copy): the live handle's X()/R() are the
+	// particle (chassis origin) frame - the same frame the cached chassis-relative offsets
+	// expect, equivalent to the old GetGlobalPose_AssumesLocked read but with zero phase lag.
+	const FTransform BodyTM(RoverPhysicsThread::ToQuat(ChassisPTBody->R()),
+							RoverPhysicsThread::ToVector(ChassisPTBody->X()));
 
-	// Cache the chassis-relative geometry for the physics substep (SimulateSuspension):
-	// it is re-applied to the CURRENT chassis body transform on the physics thread.
-	const FTransform RootTM = Root->GetComponentTransform();
-	HardpointOffsetFromChassis = RootTM.InverseTransformPosition(MyTM.GetLocation());
-	SuspensionAxisChassisLocal = RootTM.InverseTransformVectorNoScale(DownWorld).GetSafeNormal();
+	// Static chassis-relative geometry -> world at the CURRENT pose (pure math).
+	const FQuat ChassisQuat = BodyTM.GetRotation();
+	const FVector HardpointWorld = BodyTM.TransformPosition(HardpointOffsetFromChassis);
+	const FVector DownWorld = BodyTM.TransformVectorNoScale(SuspensionAxisChassisLocal).GetSafeNormal();
 
-	// Steering is a yaw about the suspension axis: it only rotates the wheel forward direction.
-	const FQuat SteeredQuat = ComponentQuat * FQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
-	WheelForwardChassisLocal =
-		RootTM.InverseTransformVectorNoScale(SteeredQuat.RotateVector(FVector::ForwardVector)).GetSafeNormal();
+	// Steered wheel forward direction: yaw about the suspension axis. Steering is applied on
+	// this thread during the async tick, so the sweep shape always matches this step's steering.
+	const FQuat SteeredQuat =
+		ChassisQuat * WheelQuatChassisLocal * FQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
+	const FVector ForwardWorld = SteeredQuat.RotateVector(FVector::ForwardVector).GetSafeNormal();
+
+	// Cache the pose-derived vectors for SimulateSuspension (same thread, same tick).
+	HardpointWorldThisTick = HardpointWorld;
+	DownWorldThisTick = DownWorld;
+	ForwardWorldThisTick = ForwardWorld;
 
 	// ---------------------------------------------------------------
-	// Shape sweep: the shape represents the tire footprint (cross-section), so curbs,
-	// logs and rocks are rolled over smoothly instead of spiking a ray. The sweep reaches
-	// past the footprint radius by the wheel-radius surplus so full droop still puts the
-	// VISUAL tire bottom (WheelRadiusCm below the center) exactly onto the ground.
+	// Shape sweep against the physics scene: the shape represents the tire footprint
+	// (cross-section), so curbs, logs and rocks are rolled over smoothly instead of spiking a
+	// ray. The sweep reaches past the footprint radius by the wheel-radius surplus so full droop
+	// still puts the VISUAL tire bottom (WheelRadiusCm below the center) exactly onto the
+	// ground. The chassis actor itself is excluded via the cached owner filter.
 	// ---------------------------------------------------------------
 	const float ExtraSweepDepthCm = FMath::Max(0.f, Cfg.WheelRadiusCm - FMath::Max(Cfg.SweepRadiusCm, 1.f));
-	const FVector Start = MyTM.GetLocation();
+	const FVector Start = HardpointWorld;
 	const FVector End = Start + DownWorld * (Cfg.RestLengthCm + ExtraSweepDepthCm);
 
 	FCollisionShape Shape;
@@ -264,10 +312,12 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 		Shape = FCollisionShape::MakeSphere(FMath::Max(Cfg.SweepRadiusCm, 1.f));
 	}
 
-	FCollisionQueryParams Params(TEXT("VehicleWheelSuspension"), bSweepComplex, GetOwner());
+	FCollisionQueryParams Params(TEXT("VehicleWheelSuspensionAsync"), bSweepComplex, CachedOwnerRaw);
 
 	FHitResult Hit;
-	const bool bHit = World->SweepSingleByChannel(Hit, Start, End, SweepRotation, SweepChannel, Shape, Params);
+	const bool bHit = FPhysicsInterface::GeomSweepSingle(CachedWorldRaw, Shape, SweepRotation, Hit, Start, End,
+														 SweepChannel, Params,
+														 FCollisionResponseParams::DefaultResponseParam);
 
 	if (bHit && Hit.bBlockingHit)
 	{
@@ -305,11 +355,9 @@ void UVehicleWheelComponent::UpdateSuspensionSweep()
 		const FString ChannelName = ChannelEnum
 										? ChannelEnum->GetNameStringByValue(SweepChannel.GetValue())
 										: FString::FromInt(SweepChannel.GetValue());
-		UE_LOG(LogTemp, Warning, TEXT("[ROVER] %s sweep: channel=%s grounded=%d length=%.1fcm"), *GetName(),
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] %s async sweep: channel=%s grounded=%d length=%.1fcm"), *GetName(),
 			   *ChannelName, bIsGrounded ? 1 : 0, SuspensionLengthCm);
 	}
-
-	DrawDebugTelemetry(); // game thread only; internally checks the flag
 }
 
 void UVehicleWheelComponent::ResetDamperDelta()
@@ -324,75 +372,66 @@ void UVehicleWheelComponent::ResetDamperDelta()
 }
 
 // ---------------------------------------------------------------------------
-// Physics substep (physics thread, called by AVehiclePawn::CustomPhysics)
+// Physics tick (physics thread, called by AVehiclePawn::AsyncPhysicsTickActor)
 // ---------------------------------------------------------------------------
 
-void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInstance* ChassisBody)
+void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
+												Chaos::FRigidBodyHandle_Internal* ChassisPTBody)
 {
 	const UVehicleWheelData& Cfg = GetEffectiveConfig();
-	if (!ChassisBody || SolverDeltaTime <= KINDA_SMALL_NUMBER)
+	if (!ChassisPTBody || FixedDeltaTime <= KINDA_SMALL_NUMBER)
 	{
 		return;
 	}
-	const FTransform BodyTM = ChassisBody->GetUnrealWorldTransform();
 
-	// Suspension axis & hardpoint from the CURRENT chassis body transform (thread-safe).
-	const FVector HardpointWorld = BodyTM.TransformPosition(HardpointOffsetFromChassis);
-	const FVector DownWorld = BodyTM.TransformVectorNoScale(SuspensionAxisChassisLocal).GetSafeNormal();
-	const FVector ForwardWorld = BodyTM.TransformVectorNoScale(WheelForwardChassisLocal).GetSafeNormal();
+	// Pose-derived world vectors cached by UpdateSuspensionSweep() on this same thread / tick:
+	// the suspension length was computed against the CURRENT chassis pose, no stale anchors.
+	const FVector HardpointWorld = HardpointWorldThisTick;
+	const FVector DownWorld = DownWorldThisTick;
+	const FVector ForwardWorld = ForwardWorldThisTick;
+	const FVector ContactPoint =
+		bSweepHitCached ? CachedImpactPoint : (HardpointWorld + DownWorld * SuspensionLengthCm);
 
-	// Recompute the suspension length against the cached world contact point.
-	float LengthCm = Cfg.RestLengthCm;
-	if (bSweepHitCached)
-	{
-		const float ToContactCm = FVector::DotProduct(CachedImpactPoint - HardpointWorld, DownWorld);
-		// Subtract the WHEEL radius projected onto the suspension axis: the tire center rides one
-		// rolling radius above the contact along the contact normal. On flat ground this term is
-		// exactly WheelRadiusCm (the tire bottom touches the ground); on curb edges it shrinks
-		// smoothly (the tire climbs the obstacle).
-		const float ContactOffsetCm =
-			FMath::Max(Cfg.WheelRadiusCm, 1.f) * FMath::Max(0.f, -FVector::DotProduct(DownWorld, CachedImpactNormal));
-		LengthCm = FMath::Clamp(ToContactCm - ContactOffsetCm, 0.f, Cfg.RestLengthCm);
-	}
-	SuspensionLengthCm = LengthCm;
+	// Solver state read straight from the physics-thread handle (same substep as the sweep):
+	// velocity AT the contact patch (v + omega x r about the CoM) drives the tire friction
+	// model, and the real chassis mass feeds the stability-clamp fallback.
+	const FVector ContactVelocity = RoverPhysicsThread::GetVelocityAtPoint(ChassisPTBody, ContactPoint);
+	const float ChassisMassKg = FMath::Max(RoverPhysicsThread::GetMassKg(ChassisPTBody, ChassisMassKgFallback), 1.f);
 
 	// Compression & damper velocity (cm, cm/s). Compression is x = RestLength - Length, so the
 	// compression velocity is the NEGATED length rate: positive while the suspension compresses.
-	// The velocity division uses the clamped SafeDt (guards against ~zero / huge frames); the
-	// RAW solver delta is reserved for the stability clamps below. One-shot freeze after a
-	// pathological frame (pause / Alt+Tab, see ResetDamperDelta): the damper sees zero velocity
-	// for that substep, so it cannot fire a phantom impulse.
-	const float SafeDt = FMath::Clamp(SolverDeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
-	const float CompressionCm = FMath::Max(0.f, Cfg.RestLengthCm - LengthCm);
+	// The suspension length is FRESH every fixed async tick (the sweep above ran against the
+	// current pose), so there are no stale-anchor damper spikes; the one-shot freeze
+	// (ResetDamperDelta) still neutralizes the first tick after a teleport / recover event.
+	const float SafeDt = FMath::Clamp(FixedDeltaTime, MinSafeSubstepDeltaTime, MaxSafeSubstepDeltaTime);
+	const float CompressionCm = FMath::Max(0.f, Cfg.RestLengthCm - SuspensionLengthCm);
 	const float CompressionVelocityCmPerS =
 		bFreezeDamperNextSubstep
 			? 0.f
-			: FMath::Clamp((LastSuspensionLengthCm - LengthCm) / SafeDt, -MaxDamperVelocityCmPerS,
+			: FMath::Clamp((LastSuspensionLengthCm - SuspensionLengthCm) / SafeDt, -MaxDamperVelocityCmPerS,
 						   MaxDamperVelocityCmPerS);
 	bFreezeDamperNextSubstep = false;
-	LastSuspensionLengthCm = LengthCm;
+	LastSuspensionLengthCm = SuspensionLengthCm;
 	LastCompressionVelocityCmPerS = CompressionVelocityCmPerS;
 	Compression01 = FMath::Clamp(CompressionCm / FMath::Max(Cfg.TravelLengthCm, 1.f), 0.f, 1.f);
 
 	// ---------------------------------------------------------------
-	// Numerical-stability clamps against the REAL solver step. The suspension is an explicit
+	// Numerical-stability clamps against the FIXED async step. The suspension is an explicit
 	// spring-damper: semi-implicit Euler integration explodes once c * dt / m >= 2 (damper) or
-	// w * dt >= 2 (spring, w = sqrt(k / m)). Both thresholds sit just below MaxPhysicsDeltaTime
-	// (1/30 s), which is exactly why a throttled / unfocused-editor frame shook the rover apart.
-	// The clamps use the per-wheel sprung mass share (a conservative lower bound of the true
-	// contact-point effective mass) and are a NO-OP for dt <= 1/60 s with the default tuning.
+	// w * dt >= 2 (spring, w = sqrt(k / m)). With the fixed 1/60 s step and the default tuning
+	// the clamps are a NO-OP - they only guard against aggressive Blueprint tuning.
 	// ---------------------------------------------------------------
 	const float MassKg = (SprungMassKgPerWheel > KINDA_SMALL_NUMBER)
 		? SprungMassKgPerWheel
-		: ChassisBody->GetBodyMass() / 8.0f; // fallback: the 8-wheel project layout
-	const float DamperRateLimit = DamperStabilityMargin * 2.0f * MassKg / (100.0f * SolverDeltaTime);
+		: ChassisMassKg / 8.0f; // fallback: the 8-wheel project layout
+	const float DamperRateLimit = DamperStabilityMargin * 2.0f * MassKg / (100.0f * SafeDt);
 	// Static-support floor for the total spring budget: the suspension must still hold its weight
 	// share within the designed travel at extreme deltas, otherwise the chassis sags onto the
 	// ground and the collision solver starts fighting the springs (rocking / flipping on
 	// throttled frames). 2x weight share / travel ~ the ride sits at half travel at worst.
 	const float SpringRateFloorNPerCm = (2.0f * MassKg * 9.81f) / FMath::Max(Cfg.TravelLengthCm, 1.0f);
 	const float SpringRateLimitTotal = FMath::Max(
-		MassKg * FMath::Square(SpringStabilityMargin * 2.0f / SolverDeltaTime) / 100.0f,
+		MassKg * FMath::Square(SpringStabilityMargin * 2.0f / SafeDt) / 100.0f,
 		SpringRateFloorNPerCm);
 	const float DamperRateNPerCmPerS = FMath::Min(Cfg.DamperRateNPerCmPerS, DamperRateLimit);
 	const float SpringRateNPerCm = FMath::Min(Cfg.SpringRateNPerCm, SpringRateLimitTotal);
@@ -404,33 +443,62 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	// Hooke spring + damper with bump/rebound limits (N).
 	// F = k * compression + c * compression_velocity (pushes the chassis away from the ground);
 	// the damper term must resist BOTH compression and rebound - a wrong sign pumps energy in.
+	//
+	// The storative (spring + bump stop) and dissipative (damper) components are capped
+	// SEPARATELY. Capping the SUMMED force pinned the whole strut at the per-wheel ceiling
+	// through the entire compression stroke: the damper's dissipation was thrown away exactly
+	// when it had to act, the pinned constant-force wall gave every absorbed joule straight
+	// back (a conservative trampoline), and with zero dissipation during the droop / free
+	// flight phase a hard landing or spawn drop degenerated into a self-sustaining bounce
+	// limit cycle on flat ground - telemetry showed NormalLoadN sitting at the 3.5 g ceiling
+	// (12862 N at the 3000 kg default) on a STANDING rover.
 	// ---------------------------------------------------------------
-	float SuspensionForceN = SpringRateNPerCm * CompressionCm + DamperRateNPerCmPerS * CompressionVelocityCmPerS;
 	const float OverTravelCm = CompressionCm - Cfg.TravelLengthCm;
+	float EffectiveSpringNPerCm = SpringRateNPerCm;
+	float SpringBumpForceN = SpringRateNPerCm * CompressionCm;
 	if (OverTravelCm > 0.f)
 	{
 		// Bump stop: extra stiff spring beyond the designed travel.
-		SuspensionForceN += BumpStopRateNPerCm * OverTravelCm;
+		SpringBumpForceN += BumpStopRateNPerCm * OverTravelCm;
+		EffectiveSpringNPerCm += BumpStopRateNPerCm;
 	}
-	SuspensionForceN = FMath::Max(0.f, SuspensionForceN); // the suspension can only push
-	// Mass-relative safety ceiling: a light rover must not be launched into orbit by the bump
-	// stop (MaxSuspensionForceN is set by the pawn from the chassis mass; 0 = uncapped).
+	// Implicit-denominator stability terms for the fixed async step: the semi-implicit Euler
+	// correction divides each explicit component by
+	//   1 + (c * dt + k * dt^2) / (m * 100)
+	// (the x100 folds the kg -> native mass unit conversion). With the default tuning at dt =
+	// 1/60 s the factor is ~1.0002 - negligible softening - but it hardens the math against
+	// aggressive spring / damper rates without changing the static equilibrium.
+	const float SpringDenominator = 1.0f + (EffectiveSpringNPerCm * SafeDt * SafeDt) / (MassKg * 100.0f);
+	const float DamperDenominator = 1.0f + (DamperRateNPerCmPerS * SafeDt) / (MassKg * 100.0f);
+	SpringBumpForceN /= SpringDenominator;
+	const float DamperForceN = (DamperRateNPerCmPerS * CompressionVelocityCmPerS) / DamperDenominator;
+
+	// Ceiling on the STORATIVE force only: a light rover must not be launched into orbit by a
+	// stiff bump stop (MaxSuspensionForceN is set by the pawn from the chassis mass; 0 = uncapped).
+	float CappedSpringBumpN = FMath::Max(0.f, SpringBumpForceN); // the spring can only push
+	// The dissipative force is bounded by the same magnitude so a teleport-class velocity spike
+	// still cannot inject an unbounded impulse - but INSIDE the bound it always passes, keeping
+	// the compression / rebound damping active through the whole stroke (no trampoline).
+	float CappedDamperN = DamperForceN;
 	if (MaxSuspensionForceN > KINDA_SMALL_NUMBER)
 	{
-		SuspensionForceN = FMath::Min(SuspensionForceN, MaxSuspensionForceN);
+		CappedSpringBumpN = FMath::Min(CappedSpringBumpN, MaxSuspensionForceN);
+		CappedDamperN = FMath::Clamp(CappedDamperN, -MaxSuspensionForceN, MaxSuspensionForceN);
 	}
+	float SuspensionForceN = FMath::Max(0.f, CappedSpringBumpN + CappedDamperN);
 	NormalLoadN = SuspensionForceN;
 
-	const FVector ContactPoint = bSweepHitCached ? CachedImpactPoint : (HardpointWorld + DownWorld * LengthCm);
 	if (bIsGrounded && SuspensionForceN > KINDA_SMALL_NUMBER)
 	{
-		// Vertical strut force (spring + damper + bump stop) pushes the chassis away from the ground
-		// along the suspension axis. It is applied at the strut hardpoint (top mount of the shock to
-		// the chassis frame) instead of the contact patch, so the spring no longer generates the
-		// pitch / roll torque of the contact-patch lever arm. Force formula is unchanged.
-		// N -> native (* 100.f).
+		// Vertical strut force (spring + damper + bump stop) pushes the chassis away from the
+		// ground along the suspension axis. It is applied AT THE STRUT HARDPOINT (top mount of
+		// the shock to the chassis frame) instead of the contact patch, so the spring does not
+		// generate the pitch / roll torque of the contact-patch lever arm. N -> native (* 100).
 		const FVector SuspensionForceVector = -DownWorld * (SuspensionForceN * NewtonsToNative);
-		ChassisBody->AddForceAtPosition(SuspensionForceVector, HardpointWorld);
+		// Accumulated straight into the solver body of THIS substep: linear term at the CoM +
+		// torque term ((HardpointWorld - CoM) x F), native kg*cm/s^2 units. No game-thread
+		// wrapper, no write lock, no phase lag.
+		RoverPhysicsThread::AddForceAtPosition(ChassisPTBody, SuspensionForceVector, HardpointWorld);
 	}
 
 	// ---------------------------------------------------------------
@@ -442,13 +510,10 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	// Effective brake torque of this substep: ABS-capped service brake + uncapped handbrake /
 	// auto-hold. Recomputed with the ABS cap below (grounded, loaded wheels only).
 	float TotalBrakeTorqueNm = BrakeTorqueNm + HandbrakeTorqueNm;
+	float SpeedAlongRollCmS = 0.f; // hoisted: the standstill spin killer below reads it when airborne
 	if (bIsGrounded && NormalLoadN > KINDA_SMALL_NUMBER)
 	{
-		const FVector BodyVelocity = ChassisBody->GetUnrealWorldVelocity();
-		const FVector BodyOmega = ChassisBody->GetUnrealWorldAngularVelocityInRadians();
-		const FVector ContactVelocity =
-			BodyVelocity + FVector::CrossProduct(BodyOmega, ContactPoint - ChassisBody->GetCOMPosition());
-		const float SpeedAlongRollCmS = FVector::DotProduct(ContactVelocity, ForwardWorld);
+		SpeedAlongRollCmS = FVector::DotProduct(ContactVelocity, ForwardWorld);
 
 		// Wheel lateral axis: the steered wheel rolls along ForwardWorld, slides along RightWorld.
 		const FVector RightWorld = FVector::CrossProduct(ForwardWorld, DownWorld).GetSafeNormal();
@@ -475,9 +540,12 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 		// Brake opposes the ground speed (soft sign to avoid jitter around a standstill).
 		const float BrakeDirection = FMath::Clamp(SpeedAlongRollCmS / BrakeSpeedDeadzoneCmPerS, -1.f, 1.f);
 		RequestedForceN -= BrakeDirection * TotalBrakeTorqueNm * NewtonMetersPerCmToNewtons / WheelRadiusCm;
-		// Rolling resistance always opposes the motion, scaled by the surface multiplier.
+		// Rolling resistance always opposes the motion, scaled by the surface multiplier. The
+		// direction fades in over the brake deadzone: a hard Sign() flips with the contact
+		// velocity noise of a standing rover and saws the ground tick after tick.
+		const float RollingDirection = FMath::Clamp(SpeedAlongRollCmS / BrakeSpeedDeadzoneCmPerS, -1.f, 1.f);
 		RequestedForceN -=
-			FMath::Sign(SpeedAlongRollCmS) * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
+			RollingDirection * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
 
 		// Friction circle: longitudinal and lateral demands share the available grip. Without the
 		// lateral term nothing resists sideways slip and the rover drifts like on ice: braking
@@ -504,7 +572,9 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 		// contact patch. N -> native (* 100.f).
 		const FVector TireHorizontalForceVector = ForwardWorld * (AppliedForceN * NewtonsToNative) +
 										  RightWorld * (LateralForceN * NewtonsToNative);
-		ChassisBody->AddForceAtPosition(TireHorizontalForceVector, ContactPoint);
+		// Accumulated straight into the solver body of THIS substep at the contact patch (world
+		// force + torque about the CoM, native kg*cm/s^2 units).
+		RoverPhysicsThread::AddForceAtPosition(ChassisPTBody, TireHorizontalForceVector, ContactPoint);
 
 		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
 		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;
@@ -551,6 +621,15 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 		WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, RollingCouplingRate);
 	}
 
+	// Standstill spin killer: with zero throttle demand and a near-zero surface speed the spin
+	// decays exponentially to rest instead of chasing the contact-velocity noise through the
+	// STICK snap - the wheels stop sawing the ground / vibrating the mesh on a standing rover.
+	if (FMath::Abs(DriveTorqueNm) <= KINDA_SMALL_NUMBER &&
+		FMath::Abs(SpeedAlongRollCmS) < StandstillSpinKillSpeedCmPerS)
+	{
+		WheelAngularVelocity *= FMath::Exp(-StandstillSpinKillRate * SafeDt);
+	}
+
 	// Telemetry slip reference: rolling speed of the last grounded substep (0 when airborne).
 	LastRollingOmegaRadPerS = bIsGrounded ? RollingOmega : 0.f;
 
@@ -571,6 +650,13 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	if (!TireMesh)
 	{
 		return;
+	}
+
+	// Safety net: apply the axle-driven tire override if it was not applied at BeginPlay yet
+	// (game thread only - the async tick never touches render state).
+	if (TireMeshOverride && TireMesh->GetStaticMesh() != TireMeshOverride)
+	{
+		TireMesh->SetStaticMesh(TireMeshOverride);
 	}
 
 	const float TravelCm = FMath::Max(Cfg.TravelLengthCm, 1.f);
@@ -624,6 +710,10 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 
 	TireMesh->SetRelativeLocation(FVector(ArcOffsetX, ArcOffsetY, -SuspensionLengthCm));
 	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat * MirrorQuat);
+
+	// Debug telemetry moved here from the sweep: DrawDebug* is render-thread work, so it must
+	// run on the game thread (TG_PostPhysics tick), never inside the async physics tick.
+	DrawDebugTelemetry();
 }
 
 void UVehicleWheelComponent::TickComponent(float DeltaTime, ELevelTick TickType,

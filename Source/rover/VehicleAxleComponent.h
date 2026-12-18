@@ -4,13 +4,18 @@
 
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
+#include "Physics/PhysicsInterfaceDeclares.h"
 #include "VehicleAxleComponent.generated.h"
 
 class UStaticMesh;
 class UVehicleWheelComponent;
 class UVehicleWheelData;
-struct FBodyInstance;
 struct FPropertyChangedEvent;
+
+namespace Chaos
+{
+	class FRigidBodyHandle_Internal;
+}
 
 /**
  * Groups a left/right UVehicleWheelComponent pair (fixed pair, created as default subobjects).
@@ -22,8 +27,14 @@ struct FPropertyChangedEvent;
  *  - Inter-wheel differential lock couples the left/right wheel spin states.
  *
  * Threading contract:
- *  - UpdateSuspensionSweeps(): game thread, called once per frame by AVehiclePawn.
- *  - SimulateAxle(): physics thread, called by AVehiclePawn::CustomPhysics per substep.
+ *  - SetChassisPhysicsContext(): game thread (AVehiclePawn::BeginPlay) - caches the chassis
+ *    FPhysicsActorHandle and pushes it + the chassis-local geometry cache into both wheels.
+ *  - UpdateSuspensionSweeps() + SimulateAxle(): PHYSICS THREAD, called per fixed async tick by
+ *    AVehiclePawn::AsyncPhysicsTickActor with the LIVE solver body handle
+ *    (Chaos::FRigidBodyHandle_Internal from GetPhysicsThreadAPI): sweeps via
+ *    FPhysicsInterface::GeomSweepSingle, all forces accumulated straight into the solver body
+ *    (AddForce / AddTorque - no FPhysicsCommand wrappers).
+ *  - DrawDebugTelemetry(): game thread (AVehiclePawn::Tick), DrawDebug* only.
  */
 UCLASS(ClassGroup = (Vehicle), meta = (BlueprintSpawnableComponent))
 class ROVER_API UVehicleAxleComponent : public USceneComponent
@@ -157,9 +168,14 @@ public:
 	 *  SimulateAxle combines it with the hard numerical ceiling (HardVerticalForceCapN). */
 	void SetMaxSuspensionForceN(float Newtons);
 
-	/** Alt+Tab / hitch recovery: zero the damper velocity of both wheels for the current frame
+	/** Physics-thread context push from AVehiclePawn::BeginPlay (game thread): caches the
+	 *  chassis FPhysicsActorHandle (force target for the AxleDependency coupling) and pushes
+	 *  the handle + chassis mass fallback into both wheels. */
+	void SetChassisPhysicsContext(const FPhysicsActorHandle& InChassisHandle, float InChassisMassKgFallback);
+
+	/** Alt+Tab / hitch recovery: zero the damper velocity of both wheels for the current tick
 	 *  (previous compression := current compression). Physics thread only, called by
-	 *  AVehiclePawn::CustomPhysics when the incoming substep delta is pathological. */
+	 *  SimulateAxle when the incoming delta is pathological. */
 	void ResetDamperState();
 
 	/** Per-wheel sprung mass share (chassis mass / total wheels), kg. Pushed by AVehiclePawn::BeginPlay
@@ -185,20 +201,24 @@ public:
 
 	void SetTelemetryEnabled(bool bEnabled);
 
+	/** Game thread (AVehiclePawn::Tick, telemetry flag only): L/R contact line + steer /
+	 *  dependency / diff-lock state. DrawDebug* is render-thread work - never call from the
+	 *  physics thread. */
+	void DrawDebugTelemetry() const;
+
 	// ------------------------------------------------------------------
 	// Pipeline
 	// ------------------------------------------------------------------
 
-	/** Game thread: run the suspension sweep for both wheels. */
-	void UpdateSuspensionSweeps();
+	/** Physics thread: run the suspension sweep for both wheels against the physics scene from
+	 *  the CURRENT solver pose (ChassisPTBody->X()/R()). */
+	void UpdateSuspensionSweeps(Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
 
-	/** Physics substep: wheels (spring/damper/tire) + AxleDependency coupling + diff-lock coupling.
-	 *  Receives the RAW solver delta: the wheels clamp it internally for the compression-velocity
-	 *  math and apply their dt-aware spring / damper stability clamps against the real solver
-	 *  step; a pathological frame (pause / Alt+Tab, dt > 0.1 s or ~zero) zeroes the damper
-	 *  velocity for that frame. Also enforces the hard per-wheel vertical-force ceiling
+	/** Physics tick: wheels (pose / velocity / mass reads + force accumulation through the
+	 *  physics-thread solver body) + AxleDependency coupling + diff-lock coupling. Receives the
+	 *  FIXED async delta (0.016667 s). Also enforces the hard per-wheel vertical-force ceiling
 	 *  (3.5 g of the chassis weight share) on the suspension AND the AxleDependency transfer. */
-	void SimulateAxle(float DeltaTime, FBodyInstance* ChassisBody);
+	void SimulateAxle(float FixedDeltaTime, Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
 
 protected:
 	virtual void BeginPlay() override;
@@ -234,11 +254,16 @@ private:
 	float ComputeEffectiveSuspensionCapN() const;
 
 	/** AxleDependency force transfer (anti-roll bar / solid beam) between the two wheels, clamped
-	 *  to MaxForcePerWheelN (the same vertical-force ceiling as the suspension itself). */
-	void ApplyCouplingForces(FBodyInstance* ChassisBody, float MaxForcePerWheelN);
+	 *  to MaxForcePerWheelN (the same vertical-force ceiling as the suspension itself). Applied
+	 *  directly to the physics-thread solver body (ChassisPTBody->AddForce / AddTorque at the
+	 *  L/R contact points, native kg*cm/s^2). */
+	void ApplyCouplingForces(float MaxForcePerWheelN, Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
 
 	/** bAxleDiffLocked: blend the two wheel spin states toward each other. */
 	void CoupleWheelSpeeds(float DeltaTime);
 
-	void DrawDebugTelemetry() const;
+	/** Chassis FPhysicsActorHandle, cached on the game thread in SetChassisPhysicsContext. The
+	 *  pawn resolves the live physics-thread handle per tick and passes it into SimulateAxle;
+	 *  this cached proxy is the BeginPlay-time ownership of the context. */
+	FPhysicsActorHandle ChassisPhysicsActorHandle = nullptr;
 };

@@ -19,8 +19,11 @@ class UVehicleTransmissionData;
  *  - Engine torque is read from UVehicleEngineData::TorqueCurve (X = RPM, Y = N*m).
  *  - Supports LOW/HIGH transfer case range and a center differential lock.
  *
- * Threading contract: everything runs on the game thread inside UpdatePowertrain();
- * the wheels consume the per-axle drive torque inside the physics substep.
+ * Threading contract: UpdatePowertrain() runs ON THE PHYSICS THREAD once per fixed async tick
+ * (called by AVehiclePawn::AsyncPhysicsTickActor): it reads the wheel spin states this same
+ * thread maintains and pushes per-axle drive torque. Configs are primed on the game thread
+ * (PrimeConfigs, BeginPlay) so the lazy NewObject fallback never runs on the physics thread;
+ * DrawDebugTelemetry is game-thread only (AVehiclePawn::Tick).
  */
 UCLASS(ClassGroup = (Vehicle), meta = (BlueprintSpawnableComponent))
 class ROVER_API UVehiclePowertrainComponent : public UActorComponent
@@ -91,6 +94,11 @@ public:
 	/** Wire up the axles fed by the center differential. Called once by AVehiclePawn after axle discovery. */
 	void Initialize(const TArray<UVehicleAxleComponent*>& InDrivenAxles);
 
+	/** Game thread only (AVehiclePawn::BeginPlay): resolve the effective engine / transmission
+	 *  configs so the lazy NewObject fallbacks exist BEFORE the physics thread reads them in
+	 *  UpdatePowertrain (NewObject is not thread-safe). */
+	void PrimeConfigs();
+
 	// ------------------------------------------------------------------
 	// Per-frame update (game thread)
 	// ------------------------------------------------------------------
@@ -128,6 +136,10 @@ public:
 
 	void SetTelemetryEnabled(bool bEnabled);
 
+	/** Game thread only (AVehiclePawn::Tick): debug string with RPM / gear / range / center diff.
+	 *  DrawDebug* is render-thread work - never call from the physics thread. */
+	void DrawDebugTelemetry() const;
+
 private:
 	/**
 	 * Effective configs. When a public asset reference is null, a cached transient default
@@ -160,5 +172,4 @@ private:
 	void UpdateEngineRPM(float DeltaTime);
 	void UpdateGearing(float DeltaTime);
 	void DistributeDriveTorque(float DeltaTime);
-	void DrawDebugTelemetry() const;
 };

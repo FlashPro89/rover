@@ -46,8 +46,9 @@ constexpr float RadiansPerSecondToRPM = 60.f / (2.f * PI);
 
 UVehiclePowertrainComponent::UVehiclePowertrainComponent()
 {
-	// Game-thread only: the pawn drives UpdatePowertrain() from its Tick,
-	// so this component never needs its own tick function.
+	// No own game-thread tick: the pawn advances UpdatePowertrain() from its async physics tick
+	// (physics thread, fixed 60 Hz step). Telemetry drawing stays on the game thread
+	// (AVehiclePawn::Tick -> DrawDebugTelemetry).
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
@@ -91,6 +92,15 @@ const UVehicleTransmissionData& UVehiclePowertrainComponent::GetTransmissionConf
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
+
+void UVehiclePowertrainComponent::PrimeConfigs()
+{
+	// Game thread only (AVehiclePawn::BeginPlay): resolve both effective configs so the lazy
+	// NewObject fallback (GC-safe transient defaults) is created BEFORE the physics thread
+	// starts reading them inside UpdatePowertrain. NewObject is not thread-safe.
+	GetEngineConfig();
+	GetTransmissionConfig();
+}
 
 void UVehiclePowertrainComponent::Initialize(const TArray<UVehicleAxleComponent*>& InDrivenAxles)
 {
@@ -143,7 +153,7 @@ void UVehiclePowertrainComponent::SetTelemetryEnabled(bool bEnabled)
 }
 
 // ---------------------------------------------------------------------------
-// Per-frame update (game thread)
+// Per-tick update (physics thread, fixed async tick)
 // ---------------------------------------------------------------------------
 
 void UVehiclePowertrainComponent::UpdatePowertrain(float DeltaTime)
@@ -163,10 +173,8 @@ void UVehiclePowertrainComponent::UpdatePowertrain(float DeltaTime)
 	DistributeDriveTorque(DeltaTime);
 	ShiftCooldownTimer = FMath::Max(0.f, ShiftCooldownTimer - DeltaTime);
 
-	if (bDrawTelemetry)
-	{
-		DrawDebugTelemetry();
-	}
+	// NOTE: no DrawDebug* here - this runs on the physics thread. The pawn's game-thread Tick
+	// calls DrawDebugTelemetry() when telemetry is enabled.
 }
 
 void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)

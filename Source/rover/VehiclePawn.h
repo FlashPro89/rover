@@ -5,7 +5,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
 #include "InputActionValue.h"
-#include "PhysicsEngine/BodyInstance.h"
+#include "Physics/PhysicsInterfaceDeclares.h"
 #include "VehiclePawn.generated.h"
 
 class UStaticMeshComponent;
@@ -22,8 +22,11 @@ class UVehicleCameraData;
  * 8x8 offroad rover pawn.
  *
  *  - Root: UStaticMeshComponent chassis with SimulatePhysics = true.
- *  - Custom physics sub-stepping: FCalculateCustomPhysics bound to BodyInstance->AddCustomPhysics;
- *    the callback simulates every axle (spring/damper, coupling, tire forces) with the substep delta.
+ *  - Native async physics: AsyncPhysicsTickActor runs the ENTIRE vehicle simulation (steering
+ *    distribution, powertrain, per-wheel sweeps and spring/damper/tire forces via the
+ *    FPhysicsInterface Read/Write API) on the physics thread at the fixed async step
+ *    (Project Settings -> Tick Physics Async, Async Fixed Time Step Size = 1/60 s), fully
+ *    decoupled from the render frame rate.
  *  - Camera rig: 3rd person orbit boom (mouse / gamepad right stick, auto-return behind the
  *    rover) + wheel/suspension close-up camera, toggled by hotkey. Tuning: UVehicleCameraData.
  *  - Axles added in a Blueprint are auto-discovered in BeginPlay, sorted front-to-back
@@ -254,20 +257,63 @@ protected:
 	virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
 
 	// ------------------------------------------------------------------
-	// Custom physics sub-stepping
+	// Native async physics tick (physics thread, fixed 60 Hz step)
 	// ------------------------------------------------------------------
 
-	/** Registered on the chassis body in BeginPlay and re-registered every tick: a sleeping body
-	 *  ignores the callback and a recreated physics state drops the registration silently. */
-	FCalculateCustomPhysics OnCalculateCustomPhysics;
-
-	/** Physics thread callback: simulates every axle with the RAW substep delta. Each level
-	 *  clamps it internally for the velocity math and applies dt-aware spring / damper stability
-	 *  clamps against the real solver step. A pathological frame (pause / Alt+Tab, dt > 0.1 s or
-	 *  ~zero) zeroes the wheel damper velocity for that frame. */
-	void CustomPhysics(float DeltaTime, FBodyInstance* ChassisBody);
+	/** The ONLY simulation entry point: runs on the physics thread once per fixed async step
+	 *  (DeltaTime is always AsyncPhysicsTick's fixed step, 0.016667 s with the project settings).
+	 *  Resolves the LIVE solver body once per tick (FSingleParticlePhysicsProxy::
+	 *  GetPhysicsThreadAPI -> Chaos::FRigidBodyHandle_Internal: current X/R/V/W/M solver state)
+	 *  and hands it to every axle simulation: chassis-pose reads + wheel sweeps + spring/damper/
+	 *  tire forces accumulated straight into the solver body (AddForce / AddTorque). No
+	 *  FPhysicsCommand::ExecuteRead / ExecuteWrite wrappers (game-thread-only ensures + stale
+	 *  game-thread pose), no render-thread work (DrawDebug / AddOnScreenDebugMessage) and no
+	 *  game-thread-only UObject getters here. */
+	virtual void AsyncPhysicsTickActor(float DeltaTime, float SimTime) override;
 
 private:
+	// ------------------------------------------------------------------
+	// Game thread -> physics thread control snapshot (locked)
+	// ------------------------------------------------------------------
+
+	/** Per-async-tick driver commands computed on the game thread. The game thread fills the
+	 *  pending copy under ControlCommandCriticalSection inside Tick(); the physics thread swaps
+	 *  it out under the same lock at the top of AsyncPhysicsTickActor. Plain struct of PODs:
+	 *  no UObject pointers cross the boundary. Low range / center diff toggles stay single-bool
+	 *  writes on the powertrain (atomic-enough toggles, no tearing). */
+	struct FVehicleControlCommand
+	{
+		/** Throttle command AFTER the reverse-as-brake routing, -1..1 (negative = reverse intent). */
+		float ThrottleCommand = 0.f;
+
+		/** Service brake command after the reverse-as-brake routing, 0..1. */
+		float BrakeCommand = 0.f;
+
+		/** Normalized smoothed steering command, -1..1 (each steerable axle scales it by its own limit). */
+		float SteerNormalized = 0.f;
+
+		/** Handbrake hold state (parking brake axles). */
+		bool bHandbrake = false;
+	};
+
+	FCriticalSection ControlCommandCriticalSection;
+
+	/** Game thread writes, physics thread reads (both under ControlCommandCriticalSection). */
+	FVehicleControlCommand PendingControlCommand;
+
+	// ------------------------------------------------------------------
+	// Physics thread context, cached once on the game thread in BeginPlay
+	// ------------------------------------------------------------------
+
+	/** FPhysicsActorHandle (FSingleParticlePhysicsProxy*) of the chassis body, cached in BeginPlay
+	 *  so the physics thread resolves the solver-side Chaos::FRigidBodyHandle_Internal via
+	 *  GetPhysicsThreadAPI() per async tick without any game-thread-only UObject getter. */
+	FPhysicsActorHandle ChassisPhysicsActorHandle = nullptr;
+
+	/** Actual chassis mass (after the mass override), cached in BeginPlay. Feeds the per-wheel
+	 *  mass fallback inside the wheels' numerical-stability clamps. */
+	float CachedChassisMassKg = 3000.f;
+
 	// ------------------------------------------------------------------
 	// Game thread pipeline helpers
 	// ------------------------------------------------------------------
@@ -280,14 +326,13 @@ private:
 	 *  frontmost steerable axle's distance to the anchor). */
 	void ComputeWheelBase();
 
-	/** Smooth the steering input and push Ackermann angles to every steerable axle. */
+	/** Smooth the steering input on the game thread; the per-axle Ackermann distribution runs
+	 *  on the physics thread from the locked control snapshot. */
 	void UpdateSteering(float DeltaTime);
 
-	/** Push throttle to the powertrain and brake/handbrake torques to the axles. */
-	void UpdateDrivingInputs(float DeltaTime);
-
-	/** Run the suspension sweep for every wheel (game thread contact caching). */
-	void UpdateSuspensionSweeps();
+	/** Build the control snapshot (reverse-as-brake routing + steering + handbrake) and publish
+	 *  it to the physics thread under ControlCommandCriticalSection. */
+	void PublishControlCommands();
 
 	/** Attach the wheel close-up camera boom to the focus wheel. */
 	void SetupCameraRig();
@@ -339,27 +384,23 @@ private:
 	float TimeSinceLastLookInput = 0.f;
 
 	// Diagnostics: one-shot flags for the physics pipeline health logs.
-	bool bLoggedFirstCustomPhysics = false;
-	bool bLoggedSleepWake = false;
+	bool bLoggedFirstAsyncTick = false;
 
 	// ------------------------------------------------------------------
-	// Physics-rate diagnostics (accumulated on the physics thread, flushed from Tick at 1 Hz)
+	// Async-tick diagnostics (accumulated on the physics thread, flushed from Tick at 1 Hz)
 	// ------------------------------------------------------------------
 
-	/** Substeps executed since the last flush. */
-	int32 DiagnosticSubstepCount = 0;
+	/** Fixed async ticks executed since the last flush. */
+	int32 DiagnosticAsyncTickCount = 0;
 
-	/** Min / max substep delta since the last flush, seconds. */
-	float DiagnosticMinSubstepDt = TNumericLimits<float>::Max();
+	/** Min / max async tick delta since the last flush, seconds (both are the fixed step in a
+	 *  healthy session; deviation exposes a config problem, not a frame-rate coupling). */
+	float DiagnosticMinTickDt = TNumericLimits<float>::Max();
 
-	float DiagnosticMaxSubstepDt = 0.0f;
+	float DiagnosticMaxTickDt = 0.0f;
 
 	/** Seconds accumulated toward the next 1 Hz diagnostics flush. */
 	float DiagnosticFlushTimer = 0.0f;
-
-	/** Set from Tick on a huge game-thread delta; CustomPhysics zeroes the wheel damper velocity
-	 *  for that frame (one stale-anchor frame cannot inject phantom compression rates). */
-	bool bBackgroundFrame = false;
 
 	// ------------------------------------------------------------------
 	// Enhanced Input handlers
