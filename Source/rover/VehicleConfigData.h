@@ -140,27 +140,27 @@ public:
 	/** Distance between the hardpoint and the wheel center at full droop, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Suspension",
 			  meta = (ClampMin = "1", UIMin = "10", UIMax = "150", Units = "cm"))
-	float RestLengthCm = 40.f;
+	float RestLengthCm = 50.f;
 
 	/** Available bump travel measured from the rest position, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Suspension",
 			  meta = (ClampMin = "1", UIMin = "5", UIMax = "80", Units = "cm"))
-	float TravelLengthCm = 24.f;
+	float TravelLengthCm = 35.f;
 
 	/** Hooke spring rate, Newtons per cm of compression (F = -k * compression). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Suspension",
-			  meta = (ClampMin = "1", UIMin = "500", UIMax = "20000"))
-	float SpringRateNPerCm = 4000.f;
+			  meta = (ClampMin = "1", UIMin = "100", UIMax = "20000"))
+	float SpringRateNPerCm = 700.f;
 
 	/** Damper rate, Newtons per cm/s of compression velocity (F = -c * velocity). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Suspension",
-			  meta = (ClampMin = "0", UIMin = "50", UIMax = "5000"))
-	float DamperRateNPerCmPerS = 400.f;
+			  meta = (ClampMin = "0", UIMin = "10", UIMax = "5000"))
+	float DamperRateNPerCmPerS = 70.f;
 
 	/** Extra spring rate engaged beyond the bump/rebound limits, Newtons per cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Suspension",
-			  meta = (ClampMin = "0", UIMin = "5000", UIMax = "100000"))
-	float BumpStopStiffnessNPerCm = 30000.f;
+			  meta = (ClampMin = "0", UIMin = "50", UIMax = "100000"))
+	float BumpStopStiffnessNPerCm = 200.f;
 
 	// ------------------------------------------------------------------
 	// Sweep / tire
@@ -174,20 +174,20 @@ public:
 	 *  radius, NOT the rolling radius. The wheel center is kept WheelRadiusCm above the contact;
 	 *  this shape only widens the ground query for smooth curb / log roll-over. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep",
-			  meta = (ClampMin = "1", UIMin = "5", UIMax = "60", Units = "cm"))
-	float SweepRadiusCm = 16.f;
+			  meta = (ClampMin = "1", UIMin = "5", UIMax = "120", Units = "cm"))
+	float SweepRadiusCm = 62.f;
 
 	/** Capsule half height along the wheel spin axis, cm. Ignored by the sphere shape. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep",
-			  meta = (ClampMin = "0", UIMin = "2", UIMax = "40", Units = "cm"))
-	float CapsuleHalfHeightCm = 10.f;
+			  meta = (ClampMin = "0", UIMin = "2", UIMax = "100", Units = "cm"))
+	float CapsuleHalfHeightCm = 62.f;
 
 	/** Rolling radius of the tire, cm. Converts torque/speed (drive force, ABS capacity, wheel spin)
 	 *  AND defines the suspension geometry: the wheel center is kept exactly this radius above the
 	 *  ground contact, so it must match the actual visual tire mesh radius. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
-			  meta = (ClampMin = "1", UIMin = "20", UIMax = "100", Units = "cm"))
-	float WheelRadiusCm = 40.f;
+			  meta = (ClampMin = "1", UIMin = "20", UIMax = "120", Units = "cm"))
+	float WheelRadiusCm = 62.f;
 
 	/** Wheel spin inertia, kg*m^2. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
@@ -238,7 +238,7 @@ public:
 	 *     at +Y).
 	 *  0 disables the arc entirely (pure vertical strut + camber tilt). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual",
-			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20", Units = "cm"))
+			  meta = (ClampMin = "-20", UIMin = "-20", UIMax = "20", Units = "cm"))
 	float SwingArmArcMaxForwardCm = 4.f;
 
 	/** Virtual swing-arm layout: which plane the tire-mesh arc moves in. Longitudinal = the arm
