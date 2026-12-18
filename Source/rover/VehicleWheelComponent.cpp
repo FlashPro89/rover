@@ -424,8 +424,13 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 	const FVector ContactPoint = bSweepHitCached ? CachedImpactPoint : (HardpointWorld + DownWorld * LengthCm);
 	if (bIsGrounded && SuspensionForceN > KINDA_SMALL_NUMBER)
 	{
-		// Force on the chassis pushes away from the ground. N -> native (* 100.f).
-		ChassisBody->AddForceAtPosition(-DownWorld * (SuspensionForceN * NewtonsToNative), ContactPoint);
+		// Vertical strut force (spring + damper + bump stop) pushes the chassis away from the ground
+		// along the suspension axis. It is applied at the strut hardpoint (top mount of the shock to
+		// the chassis frame) instead of the contact patch, so the spring no longer generates the
+		// pitch / roll torque of the contact-patch lever arm. Force formula is unchanged.
+		// N -> native (* 100.f).
+		const FVector SuspensionForceVector = -DownWorld * (SuspensionForceN * NewtonsToNative);
+		ChassisBody->AddForceAtPosition(SuspensionForceVector, HardpointWorld);
 	}
 
 	// ---------------------------------------------------------------
@@ -495,10 +500,11 @@ void UVehicleWheelComponent::SimulateSuspension(float SolverDeltaTime, FBodyInst
 			LateralForceN *= GripScale;
 		}
 
-		// Force on the chassis at the contact patch. N -> native (* 100.f).
-		const FVector TireForce = ForwardWorld * (AppliedForceN * NewtonsToNative) +
+		// Horizontal tire friction forces (longitudinal + lateral, in the contact plane) stay at the
+		// contact patch. N -> native (* 100.f).
+		const FVector TireHorizontalForceVector = ForwardWorld * (AppliedForceN * NewtonsToNative) +
 										  RightWorld * (LateralForceN * NewtonsToNative);
-		ChassisBody->AddForceAtPosition(TireForce, ContactPoint);
+		ChassisBody->AddForceAtPosition(TireHorizontalForceVector, ContactPoint);
 
 		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
 		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;
@@ -580,7 +586,11 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	// Tire spin (about the wheel axle): VisualSpinAngleDeg integrates on the physics thread
 	// inside SimulateSuspension (substep-accurate, ground-locked while sticking), so the mesh
 	// rotation always matches the actual chassis movement. Steering yaw + camber below.
-	const float CamberDeg = Cfg.CamberAtFullTravelDeg * VisualCompression01;
+	// Camber must MIRROR between the axle sides (the same world-space tilt on both sides leans
+	// one wheel outwards and the other inwards): the mirrored (right) wheels are the tuned
+	// reference, so the plain (left) wheels get the inverted tilt angle.
+	const float CamberSideSign = bTireMeshMirrored ? 1.f : -1.f;
+	const float CamberDeg = CamberSideSign * Cfg.CamberAtFullTravelDeg * VisualCompression01;
 
 	const FQuat SteerQuat(FVector::ZAxisVector, FMath::DegreesToRadians(SteerAngleDeg));
 	const FQuat SpinQuat(FVector::YAxisVector, FMath::DegreesToRadians(VisualSpinAngleDeg));
@@ -588,8 +598,9 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 
 	// Mirrored side (right wheels of an axle): the shared tire asset is modeled with its outward
 	// face to ONE side, so yaw it 180 deg around the vertical axis. The flip is the INNERMOST
-	// factor (mesh-local, applied before spin / camber / steer): the rolling direction and the
-	// camber tilt stay identical to the non-mirrored side, only the face points the other way.
+	// factor (mesh-local, applied before spin / camber / steer): the rolling direction stays
+	// identical to the non-mirrored side, only the face points the other way (the camber tilt
+	// itself is mirrored above via CamberSideSign).
 	const FQuat MirrorQuat = bTireMeshMirrored ? FQuat(FVector::ZAxisVector, PI) : FQuat::Identity;
 
 	TireMesh->SetRelativeLocation(FVector(ArcOffsetCm, 0.f, -SuspensionLengthCm));

@@ -122,9 +122,10 @@ public:
 	void SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride);
 
 	/**
-	 * Visual-only mirror of the shared tire mesh (pushed by the owning axle for the RIGHT wheel):
-	 * yaw the mesh 180 deg around its own vertical axis so its molded outward face points away
-	 * from the chassis. Spin / camber / steering behavior is unaffected.
+	 * Side marker pushed by the owning axle for the RIGHT wheel: yaw the shared tire mesh 180 deg
+	 * around its own vertical axis so its molded outward face points away from the chassis, and
+	 * treat this side as the camber tilt reference (the opposite side inverts the angle).
+	 * Spin and steering behavior is unaffected.
 	 */
 	void SetTireMeshMirrored(bool bMirrored);
 
@@ -274,6 +275,7 @@ private:
 
 	// Mirrored tire visual (right side of an axle): UpdateVisualTransform yaws the shared tire
 	// mesh 180 deg around its own vertical axis so the molded outward face points outwards.
+	// Also marks the camber reference side: the opposite (left) wheels invert the tilt angle.
 	bool bTireMeshMirrored = false;
 
 	bool bDrawTelemetry = false;
