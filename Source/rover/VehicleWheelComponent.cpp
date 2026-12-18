@@ -577,11 +577,30 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	const float VisualCompression01 = FMath::Clamp((Cfg.RestLengthCm - SuspensionLengthCm) / TravelCm, 0.f, 1.f);
 
 	// Virtual swing-arm arc: as the suspension compresses, the wheel base also travels
-	// slightly along the arm tangent, which reads as a natural suspension arc.
-	const float DropCm = FMath::Max(0.f, Cfg.RestLengthCm - SuspensionLengthCm);
-	const float ArmSin = FMath::Clamp(DropCm / FMath::Max(Cfg.SwingArmLengthCm, 1.f), -1.f, 1.f);
-	const float ArmAngleRad = FMath::FastAsin(ArmSin);
-	const float ArcOffsetCm = Cfg.SwingArmLengthCm * (1.f - FMath::Cos(ArmAngleRad));
+	// slightly along the arm tangent, which reads as a natural suspension arm. Geometry: the
+	// excursion is the circle-chord shortening of the arc, normalized to the DESIGNED travel
+	// (VisualCompression01, quadratic at low compression), so it saturates EXACTLY at full
+	// travel - inside the bump-stop zone the arc cannot grow any further. The magnitude is
+	// hard-bounded by |SwingArmArcMaxForwardCm|; the SIGN selects the hinge side per ArmLayout
+	// (see UVehicleWheelData). 0 disables the arc entirely.
+	const float ArcNorm01 =
+		1.f - FMath::Sqrt(FMath::Max(0.f, 1.f - VisualCompression01 * VisualCompression01));
+	const float ArcCm = FMath::Abs(Cfg.SwingArmArcMaxForwardCm) * ArcNorm01;
+	const float ArcSign = FMath::Sign(Cfg.SwingArmArcMaxForwardCm);
+	// Longitudinal layout: the arc runs along the chassis X (identical for both axle sides).
+	// Transverse layout: the arc runs ACROSS the chassis and must mirror between the sides -
+	// wheels sit at -Y (left) / +Y (right), so "inboard, toward the chassis centerline" is +Y
+	// on the non-mirrored (left) wheel and -Y on the mirrored (right) wheel.
+	float ArcOffsetX = 0.f;
+	float ArcOffsetY = 0.f;
+	if (Cfg.ArmLayout == EWheelArmLayout::Transverse)
+	{
+		ArcOffsetY = ArcCm * ArcSign * (bTireMeshMirrored ? -1.f : 1.f);
+	}
+	else
+	{
+		ArcOffsetX = ArcCm * ArcSign;
+	}
 
 	// Tire spin (about the wheel axle): VisualSpinAngleDeg integrates on the physics thread
 	// inside SimulateSuspension (substep-accurate, ground-locked while sticking), so the mesh
@@ -603,7 +622,7 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	// itself is mirrored above via CamberSideSign).
 	const FQuat MirrorQuat = bTireMeshMirrored ? FQuat(FVector::ZAxisVector, PI) : FQuat::Identity;
 
-	TireMesh->SetRelativeLocation(FVector(ArcOffsetCm, 0.f, -SuspensionLengthCm));
+	TireMesh->SetRelativeLocation(FVector(ArcOffsetX, ArcOffsetY, -SuspensionLengthCm));
 	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat * MirrorQuat);
 }
 

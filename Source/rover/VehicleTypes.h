@@ -19,6 +19,25 @@ enum class EWheelSweepShape : uint8
 	Capsule
 };
 
+/**
+ * Virtual swing-arm layout of the tire-mesh arc (UVehicleWheelData::ArmLayout). Purely visual:
+ * the physical suspension stays a straight vertical strut regardless of the layout.
+ */
+UENUM(BlueprintType)
+enum class EWheelArmLayout : uint8
+{
+	/** Longitudinal arm: hinge axis runs ACROSS the axle (parallel to Y), the arc shifts the
+	 *  tire mesh along the chassis X. SwingArmArcMaxForwardCm sign: + = hinge AHEAD of the wheel
+	 *  (hub drifts toward the nose under compression), - = hinge BEHIND (hub drifts aft). */
+	Longitudinal,
+
+	/** Transverse arm (wishbone-like): hinge axis runs ALONG the chassis X, the arc shifts the
+	 *  tire mesh across the chassis Y. SwingArmArcMaxForwardCm sign: + = hinge on the chassis
+	 *  centerline side (hub drifts inboard under compression), - = hinge outboard. The
+	 *  inboard/outboard direction mirrors automatically between the axle sides. */
+	Transverse
+};
+
 /** Read-only snapshot of a single wheel state, safe to poll from Blueprints / debug HUD. */
 USTRUCT(BlueprintType)
 struct FVehicleWheelTelemetry

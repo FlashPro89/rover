@@ -76,7 +76,7 @@ AVehiclePawn::Tick (game thread) - строго в этом порядке:
    v
 TG_PostPhysics (game thread)
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
-   (SwingArmLengthCm), кватернион Steer(Yaw) x Spin(Y) x Camber(X) [x Mirror(Z, 180°)
+   (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Spin(Y) x Camber(X) [x Mirror(Z, 180°)
    на правой стороне]; угол Spin уже проинтегрирован в субстепах физики (tick только читает)
 ```
 
@@ -184,7 +184,13 @@ RPM выводится из средней угловой скорости ве�
   interp (rate 40, сходимость 1–2 кадра: приземление, сброс газа после буксования);
 - **SLIDE** (круг насыщен: грязь, ручник): свободная интеграция + мягкое сцепление rate 12 —
   пробуксовка/блокировка сохраняются (точка расширения под слип-кривую).
-Визуал: `TireMesh` (NoCollision) на дуге качания `SwingArmLengthCm` + camber при сжатии;
+Визуал: `TireMesh` (NoCollision) на дуге качания — вылет нарастает квадратично от сжатия,
+насыщается на полном ходу `TravelLengthCm`, величина жёстко ограничена `SwingArmArcMaxForwardCm`
+(0 = дуга выключена). `ArmLayout` задаёт плоскость дуги и смысл знака:
+`Longitudinal` — вдоль кузова (X; «+» = шарнир впереди колеса, «−» = позади);
+`Transverse` — поперёк кузова (Y; «+» = шарнир со стороны центральной линии, «−» = наружу;
+внутреннее направление зеркалится автоматически: +Y на левом, −Y на правом колесе)
++ camber при сжатии;
 угол спина интегрируется В СУБСТЕПЕ (physics thread), тик только читает;
 правая сторона получает разворот меша на 180° вокруг вертикали (`bMirrorRightTireMesh` на оси;
 зеркальный кватернион — **внутренний** множитель после Steer x Spin x Camber, так что
@@ -237,7 +243,8 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | `WheelRadiusCm` | 40 | `WheelInertia` | 1.5 кг·м² |
 | `RollingResistanceCoeff` | 0.015 | `RollingResistanceCurve` | null (константа 1) |
 | `bServiceBrakeABS` | true | `BrakeABSGripUsage` | 0.9 |
-| `SwingArmLengthCm` | 45 | `CamberAtFullTravelDeg` | 8 |
+| `ArmLayout` | Longitudinal | `SwingArmArcMaxForwardCm` | 4 |
+| знак дуги: «+» = шарнир вперёд/внутрь, «−» = назад/наружу | — | `CamberAtFullTravelDeg` | 8 |
 
 ---
 
@@ -250,7 +257,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 5400 / ShiftDown 1900 RPM, cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, SwingArm 45 см, Camber 8°, ABS вкл 0.9·μ |
+| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.

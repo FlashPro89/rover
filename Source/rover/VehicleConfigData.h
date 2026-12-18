@@ -226,10 +226,27 @@ public:
 	// Visual swing arm
 	// ------------------------------------------------------------------
 
-	/** Virtual swing arm length used to arc the tire mesh while the suspension moves, cm. */
+	/** Tire-mesh arc excursion magnitude, cm, reached exactly at full compression (the excursion
+	 *  saturates with the designed travel - no asin() runaway inside the bump-stop zone - and the
+	 *  bound is data-independent, so no arm/travel combination can fling the mesh away). The SIGN
+	 *  selects the hinge side per ArmLayout:
+	 *   - Longitudinal: + = hinge AHEAD of the wheel (the hub drifts toward the nose under
+	 *     compression, trailing-arm look), - = hinge BEHIND (hub drifts aft, leading-arm look).
+	 *   - Transverse: + = hinge on the CHASSIS CENTERLINE side (the hub drifts inboard under
+	 *     compression), - = hinge outboard (hub drifts toward the track edge). The inboard
+	 *     direction mirrors automatically between the axle sides (left wheels sit at -Y, right
+	 *     at +Y).
+	 *  0 disables the arc entirely (pure vertical strut + camber tilt). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual",
-			  meta = (ClampMin = "1", UIMin = "20", UIMax = "200", Units = "cm"))
-	float SwingArmLengthCm = 45.f;
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20", Units = "cm"))
+	float SwingArmArcMaxForwardCm = 4.f;
+
+	/** Virtual swing-arm layout: which plane the tire-mesh arc moves in. Longitudinal = the arm
+	 *  lies along the chassis (hinge axis across the axle), the arc shifts the mesh along X for
+	 *  both sides. Transverse = the arm lies across the chassis (hinge axis along X, wishbone
+	 *  look), the arc shifts the mesh across Y and mirrors between the left/right wheels. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual")
+	EWheelArmLayout ArmLayout = EWheelArmLayout::Longitudinal;
 
 	/** Camber (roll) angle applied at full compression, degrees. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Visual",
