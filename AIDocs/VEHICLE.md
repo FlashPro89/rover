@@ -142,14 +142,15 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 DrawDebug-телеметрия — только из GT-тика пешки):
 RPM выводится из средней угловой скорости ведущих колёс (`omega × КПП × главная × LOW`,
 `FInterpTo`, clamp Idle..Max) → момент из `TorqueCurve` (fallback — синус-арка 150..300 Н·м)
-→ авто-КПП (R/1..N, ShiftUp/Down RPM, cooldown; реверс только при WheelRPM < 60)
+→ авто-КПП (R/1..N, ShiftUp/Down RPM, cooldown; реверс только при WheelRPM < 60;
+  порог = жёсткая скорость per gear, т.к. RPM выведен из колёс: 3200 RPM ≈ 45 км/ч на 1-й при r = 62 см)
 → раздатка LOW/HIGH → межосевой дифференциал → раздача по осям с `bDriven = true`:
 при `bCenterDiffLocked` поровну, иначе по весу «колёса на земле».
 
 | UPROPERTY | Значение по умолчанию | Примечание |
 |---|---|---|
 | `EngineConfig` (`UVehicleEngineData`) | null → transient-фолбэк | Idle 800 / Max 6500 RPM, `TorqueCurve` (X=RPM, Y=Н·м), торможение двигателем 80 Н·м, RPMInterp 6, throttle interp 12 |
-| `TransmissionConfig` (`UVehicleTransmissionData`) | null → transient-фолбэк | GearRatios {3.8, 2.4, 1.6, 1.15, 0.9}, Reverse 3.2, bAutoGearbox true, ShiftUp 5400 / ShiftDown 1900, cooldown 0.6 c, FinalDrive 4.4, LOW ×2.7, КПД 0.85 |
+| `TransmissionConfig` (`UVehicleTransmissionData`) | null → transient-фолбэк | GearRatios {3.8, 2.4, 1.6, 1.15, 0.9}, Reverse 3.2, bAutoGearbox true, ShiftUp 3200 / ShiftDown 1800 (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LOW ×2.7, КПД 0.85 |
 
 ### 3.3 `UVehicleAxleComponent`
 
@@ -259,13 +260,13 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 
 | Параметр | Дефолт | Параметр | Дефолт |
 |---|---|---|---|
-| `RestLengthCm` | 40 | `SpringRateNPerCm` | 4000 |
-| `TravelLengthCm` | 24 | `DamperRateNPerCmPerS` | 400 |
-| `BumpStopStiffnessNPerCm` | 30000 | `SweepShape` | Capsule |
-| `SweepRadiusCm` | 16 | `CapsuleHalfHeightCm` | 10 |
-| `WheelRadiusCm` | 40 | `WheelInertia` | 1.5 кг·м² |
+| `RestLengthCm` | 50 | `SpringRateNPerCm` | 700 |
+| `TravelLengthCm` | 35 | `DamperRateNPerCmPerS` | 70 |
+| `BumpStopStiffnessNPerCm` | 200 | `SweepShape` | Capsule |
+| `SweepRadiusCm` | 62 | `CapsuleHalfHeightCm` | 62 |
+| `WheelRadiusCm` | 62 | `WheelInertia` | 1.5 кг·м² |
 | `RollingResistanceCoeff` | 0.015 | `RollingResistanceCurve` | null (константа 1) |
-| `bServiceBrakeABS` | true | `BrakeABSGripUsage` | 0.9 |
+| `LateralGripSpeedCmPerS` | 100 | `bServiceBrakeABS` | true (ABS 0.9·μ) |
 | `ArmLayout` | Longitudinal | `SwingArmArcMaxForwardCm` | 4 |
 | знак дуги: «+» = шарнир вперёд/внутрь, «−» = назад/наружу | — | `CamberAtFullTravelDeg` | 8 |
 | `MaxFreeSpinWheelRPM` (в воздухе) | 1650 | 0 = без ограничения |
@@ -279,9 +280,9 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | Ассет | Значения |
 |---|---|
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
-| **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 5400 / ShiftDown 1900 RPM, cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
+| **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 3200 / ShiftDown 1800 RPM (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
+| **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, боковой grip 100 см/с, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.
@@ -293,9 +294,9 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 1. **Машина не рулится**: у всех осей `MaxSteerAngleDeg = 0`. Задать > 0 минимум передней оси.
 2. **Кривая момента пустая** — работает fallback-арка (150 → ~300 → 150 Н·м синусом между
    Idle и Max). Едет, но для тюнинга назначить `TorqueCurve`.
-3. **Статический прогиб ≈ 0.9 см** (3000 кг / 8 колёс ≈ 3680 Н на колесо ÷ 4000 Н/см):
-   подвеска сидит у полного вылета — жёстко, но стабильно. Для мягкости снижать
-   `SpringRateNPerCm` (400–1000) или поднимать массу.
+3. **Статический прогиб ≈ 5.3 см** (3000 кг / 8 колёс ≈ 3680 Н на колесо ÷ 700 Н/см):
+   мягкая подвеска с запасом до полного хода 35 см. Для грузового характера поднимать
+   `SpringRateNPerCm` (1000–2000), для комфорта — снижать.
 4. **Свип по каналу Visibility**: тестовая земля обязана блокировать Visibility, иначе все
    колёса в full droop (`bIsGrounded = false`), тяги нет — машина лежит на коллизии шасси.
 5. **Колёса невидимы**, пока на **оси** не назначен `TireMeshOverride` (или меш прямо в
@@ -314,6 +315,13 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
    сознательно (без ABS).
 10. Chassis использует профиль коллизии **"Vehicle"** и масс-оверрайд через
    `SetMassOverride` — масса из ассета меша игнорируется, крутить `ChassisMassKg`.
+11. **КПП «не переключает»**: пороги `ShiftUpRPM/ShiftDownRPM` — это жёсткие скорости
+    (RPM выведен из колёс): 3200/1800 → 1→2 ≈ 45, 2→3 ≈ 71, 3→4 ≈ 106, 4→5 ≈ 148 км/ч,
+    дауншифт 2→1 ≈ 40 км/ч. Ассет `DA_RoverTransmission` ПЕРЕКРЫВАЕТ дефолты кода: если в нём
+    остались 5400/1900, апшифт на 1-й наступит только на ~76 км/ч — в коротком заезде выглядит
+    как «КПП не работает». Гистерезис: `ShiftDownRPM` держать ниже `ShiftUpRPM × 0.63`
+    (шаг 3.8→2.4), иначе коробка мигает между двумя передачами. Каждая смена пишет
+    `[ROVER] gearbox: ...` в Output Log.
 
 ---
 

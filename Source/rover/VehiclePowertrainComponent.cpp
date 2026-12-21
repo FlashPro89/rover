@@ -276,6 +276,10 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 			// Delay expired: engage the gear matching the CURRENT throttle intent.
 			CurrentGear = bReverseIntent ? 0 : 1;
 			ShiftCooldownTimer = Trans.ShiftCooldown;
+			// Rare event (rate-limited by the direction delay + shift cooldown): safe to log from
+			// the physics thread, makes the otherwise invisible automatic shifts observable in PIE.
+			UE_LOG(LogTemp, Warning, TEXT("[ROVER] gearbox: direction -> %s @ wheel %.0f RPM"),
+				   (CurrentGear == 0) ? TEXT("R") : TEXT("D"), WheelRPM);
 		}
 		return; // forward gear spreading waits until the direction shift is done
 	}
@@ -285,16 +289,22 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 		return; // reverse has a single ratio; respect the shift cooldown otherwise
 	}
 
-	// Upshift near the redline, downshift below the threshold.
+	// Upshift above the configured RPM, downshift below it. Because RPM is derived from wheel
+	// speed, both thresholds map to a fixed speed per gear; ShiftCooldown rate-limits the
+	// shift log lines.
 	if (CurrentRPM >= Trans.ShiftUpRPM && CurrentGear < Trans.GearRatios.Num())
 	{
 		++CurrentGear;
 		ShiftCooldownTimer = Trans.ShiftCooldown;
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] gearbox: upshift -> gear %d @ %.0f engine RPM"), CurrentGear,
+			   CurrentRPM);
 	}
 	else if (CurrentRPM <= Trans.ShiftDownRPM && CurrentGear > 1)
 	{
 		--CurrentGear;
 		ShiftCooldownTimer = Trans.ShiftCooldown;
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] gearbox: downshift -> gear %d @ %.0f engine RPM"), CurrentGear,
+			   CurrentRPM);
 	}
 }
 

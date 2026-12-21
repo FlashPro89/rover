@@ -80,19 +80,26 @@ public:
 			  meta = (ClampMin = "0.01", UIMin = "0.5", UIMax = "8"))
 	float ReverseGearRatio = 3.2f;
 
-	/** Enable the simplified automatic gearbox (manual API still works when disabled). */
+	/** Enable the simplified automatic gearbox. NOTE: there is NO manual shift API in this
+	 *  build - disabling it simply holds the current gear (only the R <-> D direction logic
+	 *  keeps running). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Gearbox")
 	bool bAutoGearbox = true;
 
-	/** Shift up above this RPM (automatic gearbox). */
+	/** Shift up above this RPM (automatic gearbox). Engine RPM is DERIVED from wheel speed
+	 *  (omega * gear * final * low range), so this threshold locks a shift SPEED per gear:
+	 *  3200 RPM reaches ~45 km/h in 1st (3.8 x 4.4, 62 cm wheels) -> 2nd, ~71 in 2nd -> 3rd,
+	 *  ~106 in 3rd -> 4th, ~148 in 4th -> 5th. Keep ShiftDownRPM below the post-upshift RPM
+	 *  (ShiftUpRPM x 2.4/3.8 = 0.63 is the worst ratio step) or the box hunts between gears. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Gearbox",
 			  meta = (ClampMin = "0", UIMin = "2000", UIMax = "10000"))
-	float ShiftUpRPM = 5400.f;
+	float ShiftUpRPM = 3200.f;
 
-	/** Shift down below this RPM (automatic gearbox). */
+	/** Shift down below this RPM (automatic gearbox). 1800 stays clear of the 1 -> 2 upshift
+	 *  floor (3200 x 2.4/3.8 = 2022 RPM), so a fresh upshift cannot immediately downshift back. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Gearbox",
 			  meta = (ClampMin = "0", UIMin = "500", UIMax = "5000"))
-	float ShiftDownRPM = 1900.f;
+	float ShiftDownRPM = 1800.f;
 
 	/** Minimal pause between automatic shifts, seconds. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Gearbox",
