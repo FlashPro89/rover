@@ -35,6 +35,11 @@ namespace Chaos
  *    a gentle viscous coupling.
  *  - Simple ABS: the service brake is capped at a fraction of the available grip while rolling;
  *    handbrake / auto-hold bypass the cap (they lock the wheel by design).
+ *  - Lateral stick anchor (brush model): while grounded, loaded and nearly at rest a virtual
+ *    tread imprint is pinned to the world; a soft spring-damper restores the lateral deflection,
+ *    capped at mu * NormalLoad with the anchor dragging behind the wheel on saturation (honest
+ *    breakaway). A rover parked across a slope stands still on dry ground and slides smoothly
+ *    on ice / over-steep grades instead of creeping sideways through pure viscous damping.
  *  - Visual tire mesh moved along a virtual swing-arm arc with natural camber tilt.
  *  - Physical material query under the contact patch for friction and rolling resistance.
  *
@@ -333,6 +338,17 @@ private:
 	// True when the last substep saturated the friction circle (sliding contact regime): the
 	// wheel spin decouples from the rolling speed and the surplus slip survives.
 	bool bContactSliding = false;
+
+	// Lateral stick anchor (static tread grip / brush model, physics thread only): world-space
+	// pin of the virtual tread imprint. Valid=false while airborne / unloaded / after a
+	// ResetDamperDelta recovery - the next rest tick re-pins it at the fresh contact point.
+	FVector LateralStickAnchorWorld = FVector::ZeroVector;
+	bool bLateralStickAnchorValid = false;
+
+	// Stick-anchor diagnostics refreshed per substep (physics thread writes, game-thread debug
+	// draw reads the PODs): anchor engagement flag + current lateral deflection, cm.
+	bool bLateralStickEngaged = false;
+	float LateralStickDeflectionCm = 0.f;
 
 	// Mirrored tire visual (right side of an axle): UpdateVisualTransform yaws the shared tire
 	// mesh 180 deg around its own vertical axis so the molded outward face points outwards.

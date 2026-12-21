@@ -15,7 +15,7 @@
 | `VehiclePawn.h/.cpp` | `AVehiclePawn` — пешка: шасси, камеры, ввод, руление (сглаживание на GT), тормоза; `AsyncPhysicsTickActor` — вся симуляция на physics thread (60 Гц) |
 | `VehiclePowertrainComponent.h/.cpp` | `UVehiclePowertrainComponent` — двигатель, КПП, раздатка, межосевой дифференциал (game thread) |
 | `VehicleAxleComponent.h/.cpp` | `UVehicleAxleComponent` — ось: пара колёс, Ackermann, связь подвески, межколёсный дифференциал |
-| `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, визуал |
+| `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, боковой stick-якорь покоя, визуал |
 | `VehicleConfigData.h/.cpp` | `UVehicleEngineData`, `UVehicleTransmissionData`, `UVehicleWheelData` — DataAsset-конфиги |
 | `VehicleTypes.h` | `EWheelSweepShape` (Sphere/Capsule), `FVehicleWheelTelemetry` |
 
@@ -80,7 +80,8 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
          (пружина + демпфер + бамп-стоп) / Denominator -> AddForce + AddTorque((хардпоинт-CoM)xF)
          В ХАРДПОИНТ (верхняя опора стойки); продольные (drive - brake - rolling resistance) +
          боковые силы -> AddForce + AddTorque В CONTACT POINT (полная тяга при старте с места;
-         боковое сцепление плавно масштабируется на скоростях < 100 см/с); все силы в нативных
+         боковое сцепление = вязкая модель + stick-якорь покоя: ниже 60 см/с щётка протектора держит
+         статику (потолок мю·Load, при срыве якорь ползёт за колесом), выше - чистая вязкость); все силы в нативных
          кг·см/с² (Н × 100) и аккумулируются в солвер-тело ТЕКУЩЕГО сабстепа;
          интеграция omega (STICK/SLIDE как раньше), spin-угол визуала интегрируется здесь же
       c. Axle->ApplyCouplingForces - AxleDependency (ARB 0.1-0.4, solid beam 0.8-1.0 x2),
@@ -240,6 +241,25 @@ RPM выводится из средней угловой скорости ве�
   свободно раскручивается интеграцией drive-момента до потолка `MaxFreeSpinWheelRPM`, а открытый
   межосевой дифференциал держит преднатяг 0.25 (`OpenDiffAirborneAxleTorqueWeight`) — нулевой
   момент на вывешенную ось невозможен.
+Боковое сцепление = два режима с плавным блендом (полоса 40 см/с над порогом, без ступеней силы
+на границе — нет «пинка» при переезде порога):
+- **Stick-якорь покоя** (`LateralStickSpeedCmPerS` = 60 см/с по ПОЛНОЙ горизонтальной скорости):
+  вязкий демпфер не создаёт СТАТИЧЕСКОЙ силы трения — стоящая поперёк уклона (90° к линии ската)
+  машина сползала боком (~0.6 км/ч). Пока колесо на земле, под нагрузкой и почти стоит, точка
+  контакта «примораживается» к миру (`LateralStickAnchorWorld`: первый тик покоя — пин; в движении
+  якорь плавно догоняет контакт, VInterpTo rate 15; флаг сбрасывается в воздухе / без нагрузки
+  и в `ResetDamperDelta`). Смещение пятна от якоря вдоль RightWorld даёт восстанавливающую силу
+  щётки протектора `F = −k_stick·x − c_stick·v_lateral` (дефолты 300 Н/см и 40 Н/(см/с) — мягкие:
+  ω·dt ≈ 0.15 при dt = 1/60 с, те же dt-клампы и неявный знаменатель, что у пружины подвески —
+  якорь не вибрирует на стоячей машине);
+- **Честный срыв по грунту**: потолок удержания `μ·NormalLoad` (μ = `Friction` из PhysicalMaterial
+  под пятном). Если спрос упёрся в потолок (лёд, слишком крутой косогор), якорь подтягивается за
+  колесом на величину превышения (излишек силы → см по жёсткости, клампится текущим смещением —
+  якорь не перескакивает через контакт): сцепление деградирует до кинетического потолка, машина
+  плавно сползает; на сухом грунте стоит как вкопанная (равновесное смещение якоря =
+  скатывающая сила / k_stick, движения нет). Общий бюджет по-прежнему делит круг трения
+  с продольной силой.
+Выше порога — чисто вязкая боковая модель (`LateralGripSpeedCmPerS` = 100 см/с).
 Визуал: `TireMesh` (NoCollision) на дуге качания — вылет нарастает квадратично от сжатия,
 насыщается на полном ходу `TravelLengthCm`, величина жёстко ограничена `SwingArmArcMaxForwardCm`
 (0 = дуга выключена). `ArmLayout` задаёт плоскость дуги и смысл знака:
@@ -295,6 +315,8 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | `WheelRadiusCm` | 62 | `WheelInertia` | 1.5 кг·м² |
 | `RollingResistanceCoeff` | 0.015 | `RollingResistanceCurve` | null (константа 1) |
 | `LateralGripSpeedCmPerS` | 100 | `bServiceBrakeABS` | true (ABS 0.9·μ) |
+| `LateralStickSpeedCmPerS` (порог покоя) | 60 | `StickStiffnessNPerCm` | 300 Н/см |
+| `StickDampingNPerCmPerS` | 40 Н/(см/с) | срыв: потолок `μ·Load`, якорь ползёт за колесом | — |
 | `ArmLayout` | Longitudinal | `SwingArmArcMaxForwardCm` | 4 |
 | знак дуги: «+» = шарнир вперёд/внутрь, «−» = назад/наружу | — | `CamberAtFullTravelDeg` | 8 |
 | `MaxFreeSpinWheelRPM` (в воздухе) | 1650 | 0 = без ограничения |
@@ -310,7 +332,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 3200 / ShiftDown 1800 RPM (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, боковой grip 100 см/с, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
+| **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, боковой grip 100 см/с, stick-якорь покоя: порог 60 см/с, 300 Н/см / 40 Н/(см/с), дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.
@@ -350,6 +372,11 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
     как «КПП не работает». Гистерезис: `ShiftDownRPM` держать ниже `ShiftUpRPM × 0.63`
     (шаг 3.8→2.4), иначе коробка мигает между двумя передачами. Каждая смена пишет
     `[ROVER] gearbox: ...` в Output Log.
+12. **Сползание боком на косогоре**: стоящая поперёк уклона машина держится stick-якорем покоя
+    (порог `LateralStickSpeedCmPerS` = 60 см/с, жёсткость 300 Н/см, демпфер 40 Н/(см/с)).
+    На льду / крутяке потолок `μ·Load` честно срывается — якорь ползёт за колесом, телеметрия
+    колеса покажет `+anchor X.Xcm` и режим SLIDE при срыве. `StickStiffnessNPerCm = 0`
+    отключает статику (останется чистая вязкость — ползучесть вернётся).
 
 ---
 
@@ -359,7 +386,8 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 - Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff / AxleLock над кузовом;
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
-  compression % / load N / omega / slip рад/с / stick|SLIDE.
+  compression % / load N / omega / slip рад/с / stick|SLIDE; при активном stick-якоре покоя —
+  жёлтая линия контакт→якорь + сфера якоря и `+anchor X.Xcm` (боковое смещение, см) в тексте.
 
 Вся debug-геометрия (линии, сферы, оси координат) рисуется с
 `DepthPriority = SDPG_Foreground` — **depth-тест отключен**, телеметрия видна сквозь кузов,

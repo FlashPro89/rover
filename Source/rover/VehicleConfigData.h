@@ -212,6 +212,31 @@ public:
 			  meta = (ClampMin = "10", UIMin = "30", UIMax = "300", Units = "cm/s"))
 	float LateralGripSpeedCmPerS = 100.f;
 
+	/** Lateral stick anchor (static tread grip): engages while the wheel is grounded, loaded and
+	 *  the TOTAL chassis speed stays below this threshold, cm/s. Below it a soft tread brush
+	 *  spring supplies the static friction force (a pure damper cannot hold a rover parked
+	 *  across a slope); above it the anchor chases the contact point and the pure viscous model
+	 *  runs. The stick force fades out across the fixed 40 cm/s band above the threshold. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "10", UIMin = "20", UIMax = "200", Units = "cm/s"))
+	float LateralStickSpeedCmPerS = 60.f;
+
+	/** Lateral stick brush spring (tread shear stiffness), N per cm of anchor deflection. Soft
+	 *  on purpose: with the per-wheel sprung mass (~375 kg) omega*dt ~ 0.15 at the fixed 1/60 s
+	 *  async step - far inside the explicit stability bound, so a parked rover cannot vibrate.
+	 *  Clamped at runtime by the same dt-aware limit as the suspension spring. 0 = static hold
+	 *  off (viscous damping only: the rover creeps sideways on slopes again). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0", UIMin = "50", UIMax = "2000"))
+	float StickStiffnessNPerCm = 300.f;
+
+	/** Lateral stick brush damper, N per cm/s of lateral contact speed: kills the residual creep
+	 *  velocity inside the anchor. Clamped at runtime by the same dt-aware limit as the
+	 *  suspension damper (c * dt / m < 2). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0", UIMin = "5", UIMax = "500"))
+	float StickDampingNPerCmPerS = 40.f;
+
 	/** Optional curve mapping the surface friction to a rolling resistance multiplier. Fallback: constant 1. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire")
 	TObjectPtr<UCurveFloat> RollingResistanceCurve = nullptr;

@@ -46,6 +46,16 @@ constexpr float StandstillSpinKillSpeedCmPerS = 20.0f;
 constexpr float StandstillSpinKillRate = 15.0f;
 // Released-throttle deadzone (abs of the signed -1..1 command) for the standstill spin killer.
 constexpr float StandstillSpinKillThrottleThreshold = 0.01f;
+// Lateral stick anchor (static tread grip): speed band (cm/s) ABOVE the rest threshold
+// (UVehicleWheelData::LateralStickSpeedCmPerS) over which the stick brush force fades out into
+// the pure viscous lateral tire model. No force step at the mode boundary - the switch cannot
+// kick a rover that is creeping away or coming to a stop. 40 keeps the fade inside the default
+// LateralGripSpeedCmPerS = 100 saturation speed.
+constexpr float LateralStickBlendBandCmPerS = 40.0f;
+// Lateral stick anchor: while OUT of rest mode the pinned anchor chases the contact point at
+// this FInterpTo rate (1/s), so re-entry into rest never starts from a stale anchor position
+// (the anchor is only READ in rest mode - this rate merely shapes the transition band).
+constexpr float LateralStickAnchorChaseRate = 15.0f;
 
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
@@ -386,6 +396,10 @@ void UVehicleWheelComponent::ResetDamperDelta()
 	LastSuspensionLengthCm = SuspensionLengthCm;
 	LastCompressionVelocityCmPerS = 0.f;
 	bFreezeDamperNextSubstep = true;
+	// The lateral stick anchor is position bookkeeping too: drop it so the next rest tick
+	// re-pins at the fresh contact instead of snapping a phantom deflection into the brush
+	// spring after a pause / Alt+Tab gap.
+	bLateralStickAnchorValid = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -568,12 +582,104 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		// lateral term nothing resists sideways slip and the rover drifts like on ice: braking
 		// only fights the forward component of the velocity.
 		const float TractionLimitN = FMath::Max(SurfaceFriction * NormalLoadN, 0.f);
+
+		// ---------------------------------------------------------------
+		// Lateral stick anchor (static tread grip, brush model): a viscous lateral damper alone
+		// cannot produce a STATIC friction force - at zero slip speed its force vanishes, so a
+		// rover parked across a slope (90 deg to the fall line) crept sideways at ~0.6 km/h.
+		// While the wheel is grounded, loaded and nearly at rest, pin a virtual tread imprint
+		// (LateralStickAnchorWorld) to the world and restore lateral deflection with a soft
+		// spring-damper brush. The hold caps at the surface grip ceiling mu * NormalLoadN and
+		// saturation drags the anchor along behind the wheel: honest breakaway - dry ground
+		// stands rock solid, ice and over-steep grades slide smoothly.
+		// ---------------------------------------------------------------
+		const float TotalSpeedCmS = ContactVelocity.Size2D();
+		const float StickRestSpeedCmS = FMath::Max(Cfg.LateralStickSpeedCmPerS, 1.f);
+		const bool bStickRestMode = TotalSpeedCmS < StickRestSpeedCmS;
+
+		// Anchor lifecycle (physics-thread state): pin on the FIRST rest tick after being
+		// airborne / unloaded / after a hitch recovery (ResetDamperDelta drops the flag); while
+		// out of rest mode, chase the contact point so re-entry into rest never starts from a
+		// stale anchor (no phantom deflection spike, no jerk on a fresh stop).
+		if (!bLateralStickAnchorValid)
+		{
+			LateralStickAnchorWorld = ContactPoint;
+			bLateralStickAnchorValid = true;
+		}
+		else if (!bStickRestMode)
+		{
+			// Moving / steering: smooth reset - the anchor drags along behind the wheel. It is
+			// only READ in rest mode, so the chase rate merely shapes the transition band.
+			LateralStickAnchorWorld =
+				FMath::VInterpTo(LateralStickAnchorWorld, ContactPoint, SafeDt, LateralStickAnchorChaseRate);
+		}
+
+		float StickDemandN = 0.f;
+		// Blend weight: full stick inside the rest threshold, fading into the pure viscous
+		// lateral model across the band above it - no force step at the mode boundary (no kick
+		// when the rover crosses the threshold while creeping away or coming to a stop).
+		const float StickBlend =
+			FMath::Clamp((StickRestSpeedCmS - TotalSpeedCmS) / LateralStickBlendBandCmPerS, 0.f, 1.f);
+		if (bStickRestMode)
+		{
+			// Lateral deflection of the contact patch away from the pinned anchor, along the
+			// steered wheel right axis, cm.
+			const float LateralDeflectionCm =
+				FVector::DotProduct(ContactPoint - LateralStickAnchorWorld, RightWorld);
+			// Same dt-aware stability clamps + implicit denominator as the suspension spring /
+			// damper above: the brush is an explicit spring-damper on the solver body, so
+			// aggressive Blueprint tuning must not vibrate a standing rover. With the defaults
+			// at the fixed dt = 1/60 s both clamps are no-ops and the denominator ~1.00001:
+			// omega * dt ~ 0.15 (per-wheel sprung mass ~375 kg) stays far inside the explicit
+			// stability bound, so the anchor cannot oscillate a parked vehicle.
+			const float StickStiffnessUsed = FMath::Min(Cfg.StickStiffnessNPerCm, SpringRateLimitTotal);
+			const float StickDampingUsed = FMath::Min(Cfg.StickDampingNPerCmPerS, DamperRateLimit);
+			const float StickDenominator =
+				1.0f + (StickDampingUsed * SafeDt + StickStiffnessUsed * SafeDt * SafeDt) / (MassKg * 100.0f);
+			StickDemandN = (-StickStiffnessUsed * LateralDeflectionCm - StickDampingUsed * LateralSpeedCmS) /
+						   StickDenominator;
+
+			// Coulomb breakaway: the tread can never pull harder than the surface grip allows.
+			// MaxLateralGripN = EffectiveMu * NormalLoadN where EffectiveMu = SurfaceFriction
+			// (already taken from UPhysicalMaterial::Friction under the contact patch by
+			// CachePhysicalMaterial); the friction circle below still shares this budget with
+			// the longitudinal demand.
+			const float MaxLateralGripN = TractionLimitN;
+			const float OverForceN = FMath::Max(FMath::Abs(StickDemandN) - MaxLateralGripN, 0.f);
+			if (OverForceN > KINDA_SMALL_NUMBER)
+			{
+				// Saturated (ice, or a grade steeper than mu allows): drag the anchor along
+				// behind the wheel by the excess force expressed in deflection cm - the tread
+				// imprint creeps with the sliding tire, the hold degrades to the kinetic ceiling
+				// and the rover starts sliding sideways smoothly instead of buzzing at the clamp.
+				// Clamped to the current deflection so the anchor never overshoots PAST the
+				// contact point (no deflection sign flip, no force chatter).
+				const float DragCm = FMath::Min(OverForceN / FMath::Max(StickStiffnessUsed, KINDA_SMALL_NUMBER),
+												FMath::Abs(LateralDeflectionCm));
+				LateralStickAnchorWorld += RightWorld * (FMath::Sign(LateralDeflectionCm) * DragCm);
+			}
+
+			// Physics-thread diagnostics for the game-thread debug draw (POD writes, safe).
+			bLateralStickEngaged = true;
+			LateralStickDeflectionCm = LateralDeflectionCm;
+		}
+		else
+		{
+			bLateralStickEngaged = false;
+			LateralStickDeflectionCm = 0.f;
+		}
+
 		// Contact regime of this substep for the spin integration below: the patch SLIDES when
 		// the longitudinal demand (or the combined demand) exceeds the friction circle.
 		bContactSliding = FMath::Abs(RequestedForceN) > TractionLimitN;
 		AppliedForceN = FMath::Clamp(RequestedForceN, -TractionLimitN, TractionLimitN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
-		const float LateralDemandN = -LateralSpeedCmS * (TractionLimitN / LateralSaturationSpeed);
+		// Viscous lateral tire model blended with the stick brush: at a standstill the anchor
+		// spring supplies the STATIC friction force a pure damper cannot produce; above the
+		// rest threshold the stick fades out and the viscous saturation model takes over.
+		const float LateralDemandN =
+			(-LateralSpeedCmS * (TractionLimitN / LateralSaturationSpeed)) * (1.f - StickBlend) +
+			StickDemandN * StickBlend;
 		LateralForceN = FMath::Clamp(LateralDemandN, -TractionLimitN, TractionLimitN);
 		const float CombinedAbsN = FMath::Sqrt(AppliedForceN * AppliedForceN + LateralForceN * LateralForceN);
 		bContactSliding = bContactSliding || CombinedAbsN > TractionLimitN;
@@ -595,6 +701,15 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 
 		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
 		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;
+	}
+	else
+	{
+		// Airborne or unloaded: the pinned lateral stick anchor is stale - drop it so the first
+		// rest tick on fresh ground re-pins at the new contact instead of snapping a phantom
+		// deflection spike into the brush spring (no grip without a ground reaction anyway).
+		bLateralStickAnchorValid = false;
+		bLateralStickEngaged = false;
+		LateralStickDeflectionCm = 0.f;
 	}
 
 	// ---------------------------------------------------------------
@@ -812,6 +927,17 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	DrawDebugLine(World, Hardpoint, Contact, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
 	DrawDebugSphere(World, Contact, 6.f, 8, Color, false, -1.f, DebugDrawDepthPriority, 1.5f);
 
+	// Lateral stick anchor (static tread grip): visualize the deflection of the contact patch
+	// away from the pinned world anchor while the hold is engaged (rest mode only) - the line
+	// length IS the brush spring stretch, its growth means the ceiling mu * Load is near.
+	if (bLateralStickEngaged)
+	{
+		DrawDebugLine(World, Contact, LateralStickAnchorWorld, FColor::Yellow, false, -1.f,
+					  DebugDrawDepthPriority, 2.f);
+		DrawDebugSphere(World, LateralStickAnchorWorld, 4.f, 8, FColor::Yellow, false, -1.f,
+						DebugDrawDepthPriority, 1.f);
+	}
+
 	// Sweep visualization (same no-depth-test priority): the full sweep axis (rest length plus the
 	// wheel-radius surplus, matching UpdateSuspensionSweep), the tire footprint shape and the
 	// actual rolling-radius tire circle at the current wheel center.
@@ -849,10 +975,16 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 
 	// TestBaseActor = nullptr + Duration 0.f: a non-null base actor would ADD its world location
 	// to TextLocation (double offset -> jumps).
+	// Contact regime suffix: stick / SLIDE plus the rest-mode anchor state (engagement + lateral
+	// deflection cm) - the stick anchor is what keeps a parked rover from creeping sideways.
+	FString RegimeText = bContactSliding ? TEXT("SLIDE") : TEXT("stick");
+	if (bLateralStickEngaged)
+	{
+		RegimeText += FString::Printf(TEXT(" +anchor %.1fcm"), LateralStickDeflectionCm);
+	}
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
 					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1f  slip %.1f  %s"),
 									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,
-									WheelAngularVelocity - LastRollingOmegaRadPerS,
-									bContactSliding ? TEXT("SLIDE") : TEXT("stick")),
+									WheelAngularVelocity - LastRollingOmegaRadPerS, *RegimeText),
 					nullptr, FColor::White, 0.f, true);
 }
