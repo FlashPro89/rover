@@ -47,7 +47,10 @@ constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 AVehiclePawn::AVehiclePawn()
 {
 	PrimaryActorTick.bCanEverTick = true;
-	PrimaryActorTick.TickGroup = TG_PrePhysics; // game thread: input smoothing, camera, debug only
+	// TG_PostUpdateWork: this tick draws the debug telemetry AFTER every visual component of the
+	// frame (chassis mesh, tire meshes, camera) has been placed by the engine's async-physics
+	// interpolation, so each DrawDebugString anchors on the exact transforms being rendered.
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 
 	// The vehicle simulation lives on the physics thread: enable the native async physics tick
 	// (bAsyncPhysicsTickEnabled is a protected AActor bitfield - the documented pattern is to set
@@ -185,6 +188,9 @@ void AVehiclePawn::BeginPlay()
 		   PhysSettings->AsyncFixedTimeStepSize,
 		   ChassisPhysicsActorHandle ? TEXT("ok") : TEXT("NULL"),
 		   PhysSettings->bSubstepping ? 1 : 0);
+
+	// Telemetry anchors: no seeding required - the debug draw reads the INTERPOLATED visual
+	// transforms (Chassis / TireMesh) directly, they are valid from the very first rendered frame.
 }
 
 void AVehiclePawn::Tick(float DeltaSeconds)
@@ -1022,17 +1028,26 @@ void AVehiclePawn::DrawPawnTelemetry() const
 		Summary += TEXT("\nAUTO BRAKE HOLD");
 	}
 
-	DrawDebugString(World, GetActorLocation() + FVector(0.f, 0.f, 150.f), Summary, nullptr, FColor::Orange, 0.f, true);
+	// Anchor EVERYTHING on the INTERPOLATED VISUAL transform of the chassis component: with Tick
+	// Physics Async the engine interpolates scene-component transforms at the render rate, while
+	// solver-body reads (BodyInstance COM) and physics-thread caches step at the fixed 60 Hz tick
+	// - anchoring on those made the labels/markers jump at speed.
+	const FTransform ChassisVisualTransform = GetActorTransform(); // root = interpolated Chassis
+	const FVector SummaryAnchor = ChassisVisualTransform.TransformPosition(FVector(0.f, 0.f, 150.f));
+	// TestBaseActor stays nullptr and Duration 0.f: a non-null base actor would ADD its world
+	// location to TextLocation (double offset -> jumps).
+	DrawDebugString(World, SummaryAnchor, Summary, nullptr, FColor::Orange, 0.f, true);
 
-	// Center of mass visualization: world COM of the chassis body, its offset from the chassis
-	// origin and a small local axes cross (the lowered COM is what keeps the rover stable).
-	if (Chassis && Chassis->GetBodyInstance())
+	// Center of mass visualization: the COM marker is the tuned local offset (CenterOfMassOffset,
+	// == BodyInstance COMNudge) transformed by the interpolated chassis component transform (NOT
+	// the solver body COM read), plus the origin-to-COM line and a small local axes cross.
+	if (Chassis)
 	{
-		const FVector COMPosition = Chassis->GetBodyInstance()->GetCOMPosition();
+		const FVector COMPosition = ChassisVisualTransform.TransformPosition(CenterOfMassOffset);
 		DrawDebugSphere(World, COMPosition, 10.f, 12, FColor::Red, false, -1.f, DebugDrawDepthPriority, 1.5f);
-		DrawDebugLine(World, Chassis->GetComponentLocation(), COMPosition, FColor::Red, false, -1.f,
+		DrawDebugLine(World, ChassisVisualTransform.GetLocation(), COMPosition, FColor::Red, false, -1.f,
 					  DebugDrawDepthPriority, 1.f);
-		DrawDebugCoordinateSystem(World, COMPosition, Chassis->GetComponentRotation(), 30.f, false, -1.f,
+		DrawDebugCoordinateSystem(World, COMPosition, ChassisVisualTransform.Rotator(), 30.f, false, -1.f,
 								  DebugDrawDepthPriority, 0.5f);
 	}
 }

@@ -502,12 +502,18 @@ void UVehicleAxleComponent::DrawDebugTelemetry() const
 		return;
 	}
 
-	const FVector LeftPoint = LeftWheel->GetContactPointWorld();
-	const FVector RightPoint = RightWheel->GetContactPointWorld();
+	// Anchor on the INTERPOLATED VISUAL chain: GetContactPointWorld() is the physics-thread sweep
+	// cache (fixed 60 Hz step) - it steps at the physics rate while the rendered meshes glide,
+	// which read as a jumping line + label. The visual contact anchors track the engine-
+	// interpolated tire-mesh transforms instead; the label rides this component's GT transform
+	// (a scene component in the interpolated chassis chain).
+	const FVector LeftPoint = LeftWheel->GetVisualContactPointWorld();
+	const FVector RightPoint = RightWheel->GetVisualContactPointWorld();
+	const FVector AxleLocation = GetComponentLocation();
 	const FColor Color = bAxleDiffLocked ? FColor::Yellow : FColor::Cyan;
 
 	DrawDebugLine(World, LeftPoint, RightPoint, Color, false, -1.f, DebugDrawDepthPriority, 1.f);
-	DrawDebugString(World, GetComponentLocation(),
+	DrawDebugString(World, AxleLocation,
 					FString::Printf(TEXT("Axle  steer %.1f deg  dependency %.2f  %s"), SteerAngleDeg, AxleDependency,
 									bAxleDiffLocked ? TEXT("DIFF LOCKED") : TEXT("diff open")),
 					nullptr, Color, 0.f, true);

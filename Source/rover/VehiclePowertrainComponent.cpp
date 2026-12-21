@@ -3,11 +3,11 @@
 #include "VehiclePowertrainComponent.h"
 #include "VehicleAxleComponent.h"
 #include "VehicleConfigData.h"
+#include "VehiclePawn.h"
 
 #include "Curves/CurveFloat.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
-#include "GameFramework/Pawn.h"
 
 namespace
 {
@@ -374,14 +374,21 @@ void UVehiclePowertrainComponent::DistributeDriveTorque(float /*DeltaTime*/)
 void UVehiclePowertrainComponent::DrawDebugTelemetry() const
 {
 	const UWorld* World = GetWorld();
-	const APawn* OwnerPawn = Cast<APawn>(GetOwner());
-	if (!World || !OwnerPawn)
+	const AVehiclePawn* RoverPawn = Cast<AVehiclePawn>(GetOwner());
+	if (!World || !RoverPawn)
 	{
 		return;
 	}
 
 	const FString GearText = (CurrentGear == 0) ? TEXT("R") : FString::FromInt(CurrentGear);
-	DrawDebugString(World, OwnerPawn->GetActorLocation() + FVector(0.f, 0.f, 120.f),
+	// Anchor on the INTERPOLATED chassis component transform (the engine interpolates it at the
+	// render rate under Tick Physics Async) - never on the solver body or physics-thread caches,
+	// which step at the fixed 60 Hz tick and made the label jump at speed. TestBaseActor stays
+	// nullptr: a non-null base actor would ADD its location to TextLocation (double offset).
+	const FVector TextLocation = RoverPawn->Chassis
+		? RoverPawn->Chassis->GetComponentTransform().TransformPosition(FVector(0.f, 0.f, 120.f))
+		: RoverPawn->GetActorLocation() + FVector(0.f, 0.f, 120.f);
+	DrawDebugString(World, TextLocation,
 					FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s"), CurrentRPM, *GearText,
 									bLowRange ? TEXT("LOW") : TEXT("HIGH"),
 									bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open")),

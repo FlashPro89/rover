@@ -2,6 +2,7 @@
 
 #include "VehicleWheelComponent.h"
 #include "VehicleConfigData.h"
+#include "VehiclePawn.h"
 #include "VehiclePhysicsThread.h"
 
 #include "Components/StaticMeshComponent.h"
@@ -65,8 +66,10 @@ UVehicleWheelComponent::UVehicleWheelComponent()
 {
 	// Physics runs inside the chassis substep; the component tick only refreshes the visuals.
 	PrimaryComponentTick.bCanEverTick = true;
-	PrimaryComponentTick.TickGroup = TG_PostPhysics;
-	SetTickGroup(TG_PostPhysics);
+	// TG_PostUpdateWork: visuals + debug draw run at the very end of the game frame, after the
+	// chassis mesh / camera are placed - the anchors always match the rendered transforms.
+	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
+	SetTickGroup(TG_PostUpdateWork);
 
 	TireMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("TireMesh"));
 	TireMesh->SetupAttachment(this);
@@ -660,7 +663,7 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 }
 
 // ---------------------------------------------------------------------------
-// Post-physics visuals (component tick, TG_PostPhysics)
+// Visual refresh + debug telemetry (component tick, TG_PostUpdateWork)
 // ---------------------------------------------------------------------------
 
 void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
@@ -731,7 +734,7 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat * MirrorQuat);
 
 	// Debug telemetry moved here from the sweep: DrawDebug* is render-thread work, so it must
-	// run on the game thread (TG_PostPhysics tick), never inside the async physics tick.
+	// run on the game thread (TG_PostUpdateWork tick), never inside the async physics tick.
 	DrawDebugTelemetry();
 }
 
@@ -747,6 +750,19 @@ void UVehicleWheelComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 // Debug telemetry (game thread, single pawn flag)
 // ---------------------------------------------------------------------------
 
+FVector UVehicleWheelComponent::GetVisualContactPointWorld() const
+{
+	// Rendered wheel center: the tire mesh transform is engine-interpolated (Tick Physics Async),
+	// so its world location tracks the chassis pose the renderer actually shows this frame.
+	const FVector WheelVisualWorld = TireMesh ? TireMesh->GetComponentLocation() : GetComponentLocation();
+	const AVehiclePawn* RoverPawn = Cast<AVehiclePawn>(GetOwner());
+	const FVector ChassisUp =
+		(RoverPawn && RoverPawn->Chassis) ? RoverPawn->Chassis->GetUpVector() : FVector::UpVector;
+	// Contact = rendered wheel center lowered by the rolling radius along the chassis vertical.
+	const UVehicleWheelData& Cfg = GetEffectiveConfig();
+	return WheelVisualWorld - ChassisUp * FMath::Max(Cfg.WheelRadiusCm, 1.f);
+}
+
 void UVehicleWheelComponent::DrawDebugTelemetry() const
 {
 	if (!bDrawTelemetry)
@@ -759,10 +775,18 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 		return;
 	}
 
+	// Anchor on the INTERPOLATED VISUAL chain: with Tick Physics Async the engine interpolates
+	// scene-component transforms at the render rate, while the physics-thread sweep cache
+	// (CachedImpactPoint) steps at the fixed 60 Hz tick - markers/text anchored on the raw
+	// contact jumped at speed. UpdateVisualTransform applied the tire mesh transform earlier in
+	// this same tick, so its world location IS the rendered wheel center.
+	const FVector WheelCenter = TireMesh ? TireMesh->GetComponentLocation() : GetComponentLocation();
+	const FVector Contact = GetVisualContactPointWorld();
+	const FColor Color = bIsGrounded ? FColor::Green : FColor::Red;
+
+	// Hardpoint / sweep axis come from this component's GT transform: interpolated, smooth.
 	const FVector Hardpoint = GetComponentLocation();
 	const FVector DownWorld = GetComponentQuat().RotateVector(FVector(0.f, 0.f, -1.f));
-	const FVector Contact = bSweepHitCached ? CachedImpactPoint : (Hardpoint + DownWorld * SuspensionLengthCm);
-	const FColor Color = bIsGrounded ? FColor::Green : FColor::Red;
 
 	// Foreground depth priority = depth test disabled: the telemetry stays visible through
 	// the chassis, terrain and obstacles instead of being occluded by them.
@@ -778,7 +802,8 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	DrawDebugLine(World, Hardpoint, Hardpoint + DownWorld * (Cfg.RestLengthCm + ExtraSweepDepthCm), SweepAxisColor,
 				  false, -1.f, DebugDrawDepthPriority, 0.5f);
 
-	const FVector WheelCenter = Hardpoint + DownWorld * FMath::Clamp(SuspensionLengthCm, 0.f, Cfg.RestLengthCm);
+	// WheelCenter (declared above) is the rendered tire mesh center, so the rolling-radius
+	// circle always matches the visual wheel exactly.
 	const float ShapeRadiusCm = FMath::Max(Cfg.SweepRadiusCm, 1.f);
 	// Rolling-radius silhouette: when this sphere touches the ground the visual tire mesh does too
 	// (the center is kept exactly WheelRadiusCm above the contact).
@@ -803,6 +828,8 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 		DrawDebugSphere(World, WheelCenter, ShapeRadiusCm, 10, Color, false, -1.f, DebugDrawDepthPriority, 0.5f);
 	}
 
+	// TestBaseActor = nullptr + Duration 0.f: a non-null base actor would ADD its world location
+	// to TextLocation (double offset -> jumps).
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
 					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1f  slip %.1f  %s"),
 									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,

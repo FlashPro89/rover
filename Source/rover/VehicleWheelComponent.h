@@ -49,8 +49,8 @@ namespace Chaos
  *    against the physics scene (FPhysicsInterface::GeomSweepSingle). No FPhysicsCommand
  *    wrappers (game-thread-only ensures + stale game-thread pose), no game-thread-only UObject
  *    getters.
- *  - UpdateVisualTransform(): game thread (component tick, TG_PostPhysics): tire mesh transform
- *    + debug telemetry drawing only.
+ *  - UpdateVisualTransform(): game thread (component tick, TG_PostUpdateWork): tire mesh
+ *    transform + debug telemetry drawing only.
  */
 UCLASS(ClassGroup = (Vehicle), meta = (BlueprintSpawnableComponent))
 class ROVER_API UVehicleWheelComponent : public USceneComponent
@@ -190,6 +190,12 @@ public:
 
 	/** Cached world-space contact point (falls back to the wheel location when airborne). */
 	FVector GetContactPointWorld() const;
+
+	/** Debug-draw anchor on the INTERPOLATED VISUAL chain (game thread only): the rendered wheel
+	 *  center (tire mesh world location) lowered by the wheel radius along the chassis up axis.
+	 *  Never anchor drawing on the raw physics-thread contact cache - it steps at the fixed async
+	 *  tick while the visual meshes glide at the render rate. */
+	FVector GetVisualContactPointWorld() const;
 
 	/** Directly set the wheel spin state (used by the axle diff-lock coupling). */
 	void SetAngularVelocity(float RadiansPerSecond);

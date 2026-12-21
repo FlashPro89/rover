@@ -35,7 +35,8 @@ Tick Physics Async = True, Substepping = False). Рендер-FPS больше �
    |  OnLowRangeToggle -> Powertrain->ToggleLowRange();  OnDiffLockToggle -> ToggleCenterDiffLock()
    |  OnCameraToggle -> ToggleCameraView();  OnDebugDrawToggle -> SetTelemetryEnabled()
    v
-AVehiclePawn::Tick (game thread - ТОЛЬКО ввод/камера/дебаг):
+AVehiclePawn::Tick (game thread, TG_PostUpdateWork - ТОЛЬКО ввод/камера/дебаг; тик идёт в самом
+   конце кадра, когда все визуальные компоненты уже размещены движком):
    1) UpdateSteering       - FInterpConstantTo к RawSteeringInput -> нормализованная команда
                              SteeringInput (-1..1). Раздача углов по осям НЕ здесь (см. physics thread)
    2) PublishControlCommands - reverse-as-brake маршрутизация (скорость по GT-зеркалу физики),
@@ -43,7 +44,12 @@ AVehiclePawn::Tick (game thread - ТОЛЬКО ввод/камера/дебаг)
                              FCriticalSection -> PendingControlCommand
    3) UpdateCameraOrbit    - орбита chase-камеры
    4) 1 Hz flush лога async-тика + DrawPawnTelemetry (DrawDebugString/COM; оси и трансмиссия
-                             рисуют свою телеметрию здесь же)
+                             рисуют свою телеметрию здесь же). ВСЕ якоря - от ИНТЕРПОЛИРОВАННЫХ
+                             визуальных трансформов: кузов/трансмиссия через
+                             Chassis->GetComponentTransform().TransformPosition(LocalOffset),
+                             колесо - от мирового трансформа TireMesh. Движок в режиме Tick Physics
+                             Async САМ интерполирует scene-component трансформы на рендер-частоте,
+                             а сырые точки из physics thread шагают на 60 Гц = прыжки текста
    v
 AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕДИНСТВЕННАЯ точка симуляции:
    0) Снимок команд под FCriticalSection (4 POD-числа, без UObject-указателей)
@@ -76,11 +82,15 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
          пара +F/-F через AddForce/AddTorque (Up из R() текущей позы)
       d. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
    v
-TG_PostPhysics (game thread)
+TG_PostUpdateWork (game thread, конец кадра - после всех тиков и интерполяции визуала)
+   AVehiclePawn::Tick -> ввод/камера + DrawPawnTelemetry (якоря - интерполированный трансформ
+   Chassis: TransformPosition(LocalOffset))
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
    (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Spin(Y) x Camber(X)
    [x Mirror(Z, 180°) на правой стороне]; угол Spin уже проинтегрирован в физическом тике
-   (tick только читает); здесь же DrawDebugTelemetry колеса (DrawDebug - только game thread)
+   (tick только читает); здесь же DrawDebugTelemetry колеса (DrawDebug - только game thread):
+   контакт/текст = TireMesh->GetComponentLocation() минус WheelRadiusCm по up шасси
+   (Wheel->GetVisualContactPointWorld()), НЕ сырой CachedImpactPoint (60 Гц кэш = прыжки)
 ```
 
 ### Потоковый контракт (не нарушать)
@@ -89,7 +99,7 @@ TG_PostPhysics (game thread)
 |---|---|---|
 | Ввод, сглаживание руля, reverse-as-brake, камеры | Game thread (`Tick`) | Снимок команд под `FCriticalSection` |
 | Рулевая раздача, RPM/КПП, свипы, силы подвески/шин, интеграция ω | Physics thread (`AsyncPhysicsTickActor`, фиксированные 60 Гц) | Чистый Physics-Thread API: `FSingleParticlePhysicsProxy::GetPhysicsThreadAPI()` -> `Chaos::FRigidBodyHandle_Internal` (`X/R/V/W/M`, `AddForce/AddTorque` в кг·см/с²), свип `FPhysicsInterface::GeomSweepSingle`; БЕЗ `FPhysicsCommand::ExecuteRead/Write` |
-| Визуал колеса + ВСЯ DrawDebug-телеметрия | Game thread (`TickComponent` TG_PostPhysics, `Tick`) | Только трансформ `TireMesh` и DrawDebug* |
+| Визуал колеса + ВСЯ DrawDebug-телеметрия | Game thread (`TickComponent` + `Tick` пешки - TG_PostUpdateWork, конец кадра) | Только трансформ `TireMesh` и DrawDebug*; якоря - интерполированные визуальные трансформы (`Chassis->GetComponentTransform()`, мир `TireMesh`), НЕ physics-thread кэши |
 
 Правила physics thread: никаких UObject-геттеров GT (`GetBodyInstance`, `GetOwner()` и т.п. —
 только кэш `FPhysicsActorHandle`/массы/raw-указателей, снятый в `BeginPlay`), никакого DrawDebug,
@@ -108,7 +118,10 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 ### 3.1 `AVehiclePawn`
 
 Корень: `Chassis` (UStaticMeshComponent, `SimulatePhysics = true`, профиль `"Vehicle"`).
-В конструкторе: `SetAsyncPhysicsTickEnabled(true)` — включение нативного async-физического тика.
+В конструкторе: `SetAsyncPhysicsTickEnabled(true)` — включение нативного async-физического тика;
+`PrimaryActorTick.TickGroup = TG_PostUpdateWork` — GT-тик пешки (ввод/камера/телеметрия) идёт в
+конце кадра, после интерполяции всех визуальных компонентов (якоря телеметрии = визуальные
+трансформы).
 В `BeginPlay`: масс-оверрайд + `COMNudge`, автопоиск осей (сортировка по локальному X,
 спереди назад), расчёт рулевой геометрии: якорь центра поворота (самая задняя невертуемая
 ось; если рулятся все — на полспана позади задней рулевой) и пер-осная эффективная база =
@@ -338,5 +351,19 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 рельеф и препятствия. Wheel дополнительно визуализирует свep подвески: серая ось полного
 хода (хардпоинт → rest length) и форма свера (сфера для Sphere, две сферические «кепки» +
 соединительная линия для Capsule) в текущей позиции колеса.
+
+**Анти-джиттер текста (async physics):** физический тик идёт строго на 60 Гц, но движок САМ
+интерполирует трансформы `USceneComponent` (кузов, колёса) на рендер-частоте — поэтому телеметрия
+привязана К ИНТЕРПОЛИРОВАННЫМ ВИЗУАЛЬНЫМ компонентам, а не к solver body / physics-thread кэшам:
+- кузов/трансмиссия: `Chassis->GetComponentTransform().TransformPosition(LocalOffset)`;
+- ось: `GetComponentLocation()` (GT-трансформ компонента в интерполированной цепочке);
+- колесо: мировой трансформ `TireMesh` (визуальный центр колеса), контакт = центр −
+  `WheelRadiusCm` по up-оси шасси (`Wheel->GetVisualContactPointWorld()`), НЕ сырой
+  `CachedImpactPoint` из physics thread.
+Тики телеметрии — `TG_PostUpdateWork` (пешка и колесо): рисуем в самом конце кадра, когда все
+визуальные меши уже размещены. В `DrawDebugString` везде `TestBaseActor = nullptr` и
+`Duration = 0.f`: ненулевой base actor прибавляет свою мировую позицию к `TextLocation`
+(двойной офсет = прыжки). Самописная экстраполяция по скорости НЕ используется — она расходится
+с движковой интерполяцией async-физики.
 
 Снапшот состояния колеса для HUD/BP: `Wheel->GetTelemetry()` → `FVehicleWheelTelemetry`.
