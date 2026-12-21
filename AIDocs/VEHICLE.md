@@ -33,6 +33,7 @@ Tick Physics Async = True, Substepping = False). Рендер-FPS больше �
 Клавиша (Enhanced Input)
    |  OnThrottle/Brake/Steering -> AVehiclePawn: ThrottleInput / BrakeInput / RawSteeringInput / bHandbrakeActive
    |  OnLowRangeToggle -> Powertrain->ToggleLowRange();  OnDiffLockToggle -> ToggleCenterDiffLock()
+   |  OnAxleDiffLockToggle -> ToggleAxleDiffLock() - флаг bAxleDiffLocked в снапшоте команд (-> все оси)
    |  OnCameraToggle -> ToggleCameraView();  OnDebugDrawToggle -> SetTelemetryEnabled()
    v
 AVehiclePawn::Tick (game thread, TG_PostUpdateWork - ТОЛЬКО ввод/камера/дебаг; тик идёт в самом
@@ -52,16 +53,20 @@ AVehiclePawn::Tick (game thread, TG_PostUpdateWork - ТОЛЬКО ввод/ка�
                              а сырые точки из physics thread шагают на 60 Гц = прыжки текста
    v
 AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕДИНСТВЕННАЯ точка симуляции:
-   0) Снимок команд под FCriticalSection (4 POD-числа, без UObject-указателей)
+   0) Снимок команд под FCriticalSection (5 POD-чисел, без UObject-указателей)
    1) Рулевая раздача: каждой рулевой оси Axle->SetSteerAngleNormalized(Steer, WheelBase оси)
       (Ackermann L/R внутри оси; все рулевые оси доходят до полного выворота одновременно)
    2) Powertrain->SetThrottle + UpdatePowertrain(dt): сглаживание газа -> UpdateGearing (авто-КПП,
       R при WheelRPM < 60, auto brake hold) -> UpdateEngineRPM (omega колёс x КПП x главная x LOW
       -> RPM -> FInterpTo -> clamp Idle..Max -> TorqueCurve - торможение двигателем)
-      -> DistributeDriveTorque (split: при bCenterDiffLocked поровну, иначе по весу "на земле")
+      -> DistributeDriveTorque (split: bCenterDiffLocked -> поровну; open -> по весу "на земле"
+         с преднатягом 0.25 для вывешенной оси - момент на вывешенное колесо НЕ обнуляется)
       -> Axle->SetDriveTorque() -> Wheel::SetDriveTorque()
-   3) Тормоза на оси: Service (через ABS-кап колес), Handbrake/AutoHold (без ABS, по дизайну)
-   4) Axle->SimulateAxle(dt, ChassisPTBody) на каждую ось (ChassisPTBody - живой хендл
+   3) Тормоза на оси: Service (через ABS-кап колес), Handbrake/AutoHold (без ABS, по дизайну);
+      снапшот газа оси -> колёсам (SetThrottleCommand: гейт стояночного убийцы спина)
+   4) На каждую ось: пуш команд из снапшота (SetThrottleCommand / SetBrakeTorque /
+      SetHandbrakeTorque / SetAxleDiffLocked), затем Axle->SimulateAxle(dt, ChassisPTBody)
+      (ChassisPTBody - живой хендл
       Chaos::FRigidBodyHandle_Internal из FSingleParticlePhysicsProxy::GetPhysicsThreadAPI(),
       решается пешкой ОДИН раз на тик; никаких FPhysicsCommand::ExecuteRead/ExecuteWrite - они
       game-thread-only и читают устаревшую GT-позу):
@@ -80,7 +85,8 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
          интеграция omega (STICK/SLIDE как раньше), spin-угол визуала интегрируется здесь же
       c. Axle->ApplyCouplingForces - AxleDependency (ARB 0.1-0.4, solid beam 0.8-1.0 x2),
          пара +F/-F через AddForce/AddTorque (Up из R() текущей позы)
-      d. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega тянутся к среднему (rate 25)
+      d. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega ЖЁСТКО = среднему ((L+R)*0.5,
+          момент оси и так делится 50/50) - диагональное вывешивание тянет загруженными колёсами
    v
 TG_PostUpdateWork (game thread, конец кадра - после всех тиков и интерполяции визуала)
    AVehiclePawn::Tick -> ввод/камера + DrawPawnTelemetry (якоря - интерполированный трансформ
@@ -142,11 +148,12 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 | `SteerSpeedDegPerS` / `SteerReturnSpeedDegPerS` | 120 / 180 | Отзывчивость руля, °/с |
 | `ServiceBrakeTorqueNm` / `HandbrakeTorqueNm` | 3000 / 5000 | На колесо, Н·м |
 | `WheelCameraAxleIndex` | 0 | Какая ось в close-up камере (следит за левым колесом) |
-| `DefaultMappingContext` + 8 InputActions | null | Опционально; иначе runtime-фолбэк (ниже) |
+| `DefaultMappingContext` + 9 InputActions | null | Опционально; иначе runtime-фолбэк (ниже) |
 | `bShowDebugTelemetry` | false | F3 в рантайме |
 
 Клавиши runtime-фолбэка: **W/S** газ (S = назад), **Space** тормоз, **A/D** руль,
-**LShift** ручник, **L** понижайка, **K** межосевая блокировка, **F3** телеметрия, **C** камера.
+**LShift** ручник, **L** понижайка, **K** межосевая блокировка, **J** межколёсная блокировка,
+**F3** телеметрия, **C** камера.
 
 ### 3.2 `UVehiclePowertrainComponent`
 
@@ -184,7 +191,9 @@ RPM выводится из средней угловой скорости ве�
 свой `MaxSteerAngleDeg` — все оси достигают полного выворота одновременно), связь
 подвески `AxleDependency` (0 — независимая, 0.1–0.4 — антироллбар,
 0.8–1.0 — жёсткий балочный мост), `AntiRollBarStiffnessNPerCm`,
-блокировка межколёсного `bAxleDiffLocked` (смешивание ω к среднему, rate 25),
+блокировка межколёсного `bAxleDiffLocked` (жёсткое выравнивание ω к общему среднему
+(L+R)/2; момент L/R всегда 50/50; включается клавишей **J** на пешке — снапшот команд →
+`SetAxleDiffLocked` на каждую ось),
 пересылка drive/brake/steer колёсам.
 
 | UPROPERTY | Дефолт | Примечание |
@@ -200,7 +209,7 @@ RPM выводится из средней угловой скорости ве�
 | `AntiRollBarStiffnessNPerCm` | 1200 | Н на см разницы сжатия L/R |
 | `bDriven` | true | Получает момент от раздатки |
 | `bHandbrakeAxle` | false | Обычно задние оси |
-| `bAxleDiffLocked` | false | Блокировка межколёсного (кнопка K блокирует **межосевой** в Powertrain — это другое) |
+| `bAxleDiffLocked` | false | Межколёсная блокировка — клавиша **J** (на пешке; снапшот команд → `SetAxleDiffLocked`). **K** блокирует **межосевой** в Powertrain — это другое |
 
 ### 3.4 `UVehicleWheelComponent`
 
@@ -225,6 +234,12 @@ RPM выводится из средней угловой скорости ве�
   `MaxFreeSpinWheelRPM` (дефолт 1650 RPM колеса ≈ красная линия через высшую передачу) —
   рев-лимитер по знаку; без него момент газа разгонял ω бесконечно (RPM в powertrain клампится,
   а ω колеса — нет). 0 = без потолка. Стоящие на земле нагруженные колёса не затрагиваются.
+  Стоящий «убийца спина» (`WheelOmega *= Exp(-15·dt)`) действует ТОЛЬКО на колесо НА ЗЕМЛЕ под
+  нагрузкой с отпущенным газом (|Throttle| < 0.01): в воздухе скорость поверхности = 0, поэтому
+  без гейтов затухание замораживало вывешенное колесо при нажатом газе. Теперь под газом колесо
+  свободно раскручивается интеграцией drive-момента до потолка `MaxFreeSpinWheelRPM`, а открытый
+  межосевой дифференциал держит преднатяг 0.25 (`OpenDiffAirborneAxleTorqueWeight`) — нулевой
+  момент на вывешенную ось невозможен.
 Визуал: `TireMesh` (NoCollision) на дуге качания — вылет нарастает квадратично от сжатия,
 насыщается на полном ходу `TravelLengthCm`, величина жёстко ограничена `SwingArmArcMaxForwardCm`
 (0 = дуга выключена). `ArmLayout` задаёт плоскость дуги и смысл знака:
@@ -341,7 +356,7 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 ## 6. Отладка / телеметрия
 
 Один флаг на всю машину — `bShowDebugTelemetry` (или F3 в рантайме):
-- Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff над кузовом;
+- Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff / AxleLock над кузовом;
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
   compression % / load N / omega / slip рад/с / stick|SLIDE.

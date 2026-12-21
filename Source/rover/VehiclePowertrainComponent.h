@@ -17,7 +17,9 @@ class UVehicleTransmissionData;
  *    (wheel omega * gear ratio * final drive * low range), smoothed with FMath::FInterpTo
  *    and clamped between IdleRPM and MaxRPM.
  *  - Engine torque is read from UVehicleEngineData::TorqueCurve (X = RPM, Y = N*m).
- *  - Supports LOW/HIGH transfer case range and a center differential lock.
+ *  - Supports LOW/HIGH transfer case range and a RIGID center differential lock: when engaged,
+ *    ApplyCenterDiffLockCoupling (physics thread, after the wheel-dynamics step) hard-syncs
+ *    every driven axle's average spin to one load-weighted CommonAxleOmega (dog clutches).
  *
  * Threading contract: UpdatePowertrain() runs ON THE PHYSICS THREAD once per fixed async tick
  * (called by AVehiclePawn::AsyncPhysicsTickActor): it reads the wheel spin states this same
@@ -70,6 +72,11 @@ public:
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
 	bool bCenterDiffLocked = false;
 
+	/** Common drivetrain omega of the last rigid center-lock sync, rad/s (0 while the center
+	 *  diff is open): every driven axle's average spin was forced to this value. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
+	float CommonAxleOmega = 0.f;
+
 	/** Engine torque sampled from the torque curve for the current RPM, N*m. */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
 	float CurrentEngineTorqueNm = 0.f;
@@ -105,6 +112,15 @@ public:
 
 	/** Reads wheel speeds, updates RPM / gearing and pushes per-axle drive torque. */
 	void UpdatePowertrain(float DeltaTime);
+
+	/** bCenterDiffLocked rigid coupling (PHYSICS THREAD only: AVehiclePawn::AsyncPhysicsTickActor
+	 *  calls it AFTER the axle wheel-dynamics loop of this fixed step). Weight-averages all
+	 *  driven axle spins (weight = wheel normal loads with an unloaded floor) into one
+	 *  CommonAxleOmega and hard-syncs every driven axle to it within the SAME tick - the axle
+	 *  pairs (1-2 / 3-4) cannot spin at different speeds under load. With the inter-wheel axle
+	 *  locks engaged as well, all 8 wheels end the step at exactly the same CommonWheelOmega.
+	 *  No DrawDebug* / game-thread UObject access here. */
+	void ApplyCenterDiffLockCoupling();
 
 	// ------------------------------------------------------------------
 	// Driver inputs

@@ -158,6 +158,11 @@ public:
 	 *  ABS: these brakes lock the wheel by design (drifting, holding on a slope). */
 	void SetHandbrakeTorque(float NewtonMeters);
 
+	/** Signed throttle command snapshot (-1..1) pushed every async tick by the pawn: released-
+	 *  throttle gate of the standstill spin killer. An airborne wheel under throttle must keep
+	 *  spinning up to the free-spin rev limiter instead of decaying to rest mid-air. */
+	void SetThrottleCommand(float SignedThrottle);
+
 	/** Alt+Tab / hitch recovery: previous compression := current compression, so the next
 	 *  suspension substep computes zero damper velocity (no phantom impulse after a huge frame).
 	 *  Physics thread only, called by UVehicleAxleComponent::ResetDamperState. */
@@ -297,6 +302,11 @@ private:
 	// Handbrake / auto-hold torque channel, N*m: bypasses the service-brake ABS cap on purpose
 	// (these brakes lock the wheel by design: drifting, holding on a slope).
 	float HandbrakeTorqueNm = 0.f;
+
+	// Signed throttle command of the current tick (-1..1, pawn control snapshot): released-
+	// throttle gate of the standstill spin killer. POD write/read on the physics thread
+	// (AVehiclePawn::AsyncPhysicsTickActor -> UVehicleAxleComponent::SetThrottleCommand).
+	float ThrottleCommand = 0.f;
 
 	// Compression velocity from the previous substep, cm/s (damper input).
 	float LastCompressionVelocityCmPerS = 0.f;

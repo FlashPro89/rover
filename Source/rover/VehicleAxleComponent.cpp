@@ -12,8 +12,6 @@
 namespace
 {
 constexpr float NewtonsToNative = 100.0f; // 1 N = 100 kg*cm/s^2
-// Rate at which a locked differential blends the two wheel spins together.
-constexpr float DiffLockCouplingRate = 25.0f;
 // Alt+Tab / hitch guard window for the substep delta: the spring-damper integration stays
 // numerically stable only within ~4 ms .. ~33 ms. Wider deltas are clamped into the window;
 // frames beyond 0.1 s (pause, window focus loss) or ~zero additionally zero the damper velocity.
@@ -25,6 +23,10 @@ constexpr float PathologicalSubstepDeltaTime = 0.1f;
 // independent of the Blueprint-tunable MaxSuspensionGForce.
 constexpr float MaxWheelVerticalGForce = 3.5f;
 constexpr float GravityCmPerS2 = 980.0f;
+// Center-lock speed-sync weight floor per wheel, Newtons: an airborne / unloaded wheel keeps a
+// small share of the coupling weight (~5% of a loaded wheel) so a hanging axle is still dragged
+// to the common drivetrain omega by the rigid center-diff chain.
+constexpr float CenterLockUnloadedWheelLoadFloorN = 200.0f;
 // Debug geometry depth priority: SDPG_Foreground renders with the depth test disabled, so the
 // axle telemetry line stays visible through the chassis and terrain.
 constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
@@ -130,7 +132,9 @@ void UVehicleAxleComponent::PlaceWheels()
 
 void UVehicleAxleComponent::SetSteerAngle(float Degrees, float WheelBaseCm)
 {
-	const float MaxSteer = FMath::Max(MaxSteerAngleDeg, 0.f);
+	// Magnitude of the limit: the SIGN of MaxSteerAngleDeg is a phase flag (counter-phase axle),
+	// not an asymmetric range - the absolute-degree API clamps to +/-|limit| either way.
+	const float MaxSteer = FMath::Abs(MaxSteerAngleDeg);
 	SteerAngleDeg = FMath::Clamp(Degrees, -MaxSteer, MaxSteer);
 
 	float LeftAngleDeg = SteerAngleDeg;
@@ -181,7 +185,23 @@ void UVehicleAxleComponent::SetSteerAngleNormalized(float NormalizedCommand, flo
 	// so every steerable axle starts, ramps and reaches full lock at the same input. The old
 	// absolute-command distribution clamped each axle mid-ramp, which made axles with different
 	// MaxSteerAngleDeg hit full lock at different times.
-	SetSteerAngle(FMath::Clamp(NormalizedCommand, -1.f, 1.f) * FMath::Max(MaxSteerAngleDeg, 0.f), WheelBaseCm);
+	// SIGNED multiply: a NEGATIVE MaxSteerAngleDeg mirrors the command (counter-phase rear
+	// steering) while keeping the same synchronized ramp and the same |limit| at full lock. The
+	// old FMath::Max(limit, 0) floored negative limits to 0 and silently made counter-steering
+	// rear axles non-steerable.
+	SetSteerAngle(FMath::Clamp(NormalizedCommand, -1.f, 1.f) * MaxSteerAngleDeg, WheelBaseCm);
+}
+
+void UVehicleAxleComponent::SetAxleDiffLocked(bool bLocked)
+{
+	if (bAxleDiffLocked == bLocked)
+	{
+		return;
+	}
+	bAxleDiffLocked = bLocked;
+	// Rare toggle event, applied on the physics thread from the pawn's control snapshot (same
+	// logging style as the gearbox / center-diff lines - fires once per key press).
+	UE_LOG(LogTemp, Warning, TEXT("[ROVER] axle diff: %s"), bLocked ? TEXT("LOCKED") : TEXT("open"));
 }
 
 void UVehicleAxleComponent::SetDriveTorque(float TorquePerWheelNm)
@@ -193,6 +213,18 @@ void UVehicleAxleComponent::SetDriveTorque(float TorquePerWheelNm)
 	if (RightWheel)
 	{
 		RightWheel->SetDriveTorque(TorquePerWheelNm);
+	}
+}
+
+void UVehicleAxleComponent::SetThrottleCommand(float SignedThrottle)
+{
+	if (LeftWheel)
+	{
+		LeftWheel->SetThrottleCommand(SignedThrottle);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetThrottleCommand(SignedThrottle);
 	}
 }
 
@@ -471,19 +503,82 @@ void UVehicleAxleComponent::ApplyCouplingForces(float MaxForcePerWheelN,
 // Inter-wheel differential lock
 // ---------------------------------------------------------------------------
 
-void UVehicleAxleComponent::CoupleWheelSpeeds(float DeltaTime)
+void UVehicleAxleComponent::CoupleWheelSpeeds(float /*DeltaTime*/)
 {
 	if (!bAxleDiffLocked || !LeftWheel || !RightWheel)
 	{
 		return; // open inter-wheel differential: the spins stay independent
 	}
 
-	// Locked differential: blend both spins toward their average.
+	// Locked inter-wheel differential: HARD spin equalization - both omegas are forced to the
+	// exact average ((LeftOmega + RightOmega) * 0.5) with no interpolation lag. The old soft
+	// blend (FInterpTo, rate 25) let a diagonally hung rover keep spinning the airborne wheel
+	// against the loaded one for several ticks; the hard set makes the loaded wheel drag the
+	// spinning one to the same speed within ONE physics tick, so it keeps rolling forward.
+	// Drive torque needs no redistribution here: SetDriveTorque forwards the SAME N*m to both
+	// wheels (equal 50/50 split), so the grounded wheel always keeps its half of the axle
+	// torque - combined with the shared spin it finally converts into forward traction.
 	const float AverageOmega = (LeftWheel->GetAngularVelocity() + RightWheel->GetAngularVelocity()) * 0.5f;
-	LeftWheel->SetAngularVelocity(
-		FMath::FInterpTo(LeftWheel->GetAngularVelocity(), AverageOmega, DeltaTime, DiffLockCouplingRate));
-	RightWheel->SetAngularVelocity(
-		FMath::FInterpTo(RightWheel->GetAngularVelocity(), AverageOmega, DeltaTime, DiffLockCouplingRate));
+	LeftWheel->SetAngularVelocity(AverageOmega);
+	RightWheel->SetAngularVelocity(AverageOmega);
+}
+
+// ---------------------------------------------------------------------------
+// Center differential lock coupling (powertrain-driven rigid axle-pair sync)
+// ---------------------------------------------------------------------------
+
+float UVehicleAxleComponent::GetCenterLockSyncWeight() const
+{
+	// Load weighting: a grounded, loaded wheel is kinematically tied to the ground and dominates
+	// the common drivetrain omega; an airborne / unloaded wheel keeps only the floor share so a
+	// hanging axle is still dragged along by the rigid chain instead of being ignored.
+	float Weight = 0.f;
+	if (LeftWheel)
+	{
+		Weight += FMath::Max(LeftWheel->GetNormalLoad(), CenterLockUnloadedWheelLoadFloorN);
+	}
+	if (RightWheel)
+	{
+		Weight += FMath::Max(RightWheel->GetNormalLoad(), CenterLockUnloadedWheelLoadFloorN);
+	}
+	return Weight;
+}
+
+void UVehicleAxleComponent::SyncAxleSpeedToCommon(float CommonOmega)
+{
+	if (!LeftWheel && !RightWheel)
+	{
+		return;
+	}
+
+	if (bAxleDiffLocked)
+	{
+		// Both locks engaged: CoupleWheelSpeeds already collapsed the axle to a single spin at
+		// the end of SimulateAxle, so chain it rigidly - both wheels are set EXACTLY to the
+		// shared CommonWheelOmega (no shift arithmetic: all 8 wheels stay bit-identical).
+		if (LeftWheel)
+		{
+			LeftWheel->SetAngularVelocity(CommonOmega);
+		}
+		if (RightWheel)
+		{
+			RightWheel->SetAngularVelocity(CommonOmega);
+		}
+		return;
+	}
+
+	// Open inter-wheel diff: shift both wheels by the SAME axle-average error, so the axle's
+	// average lands exactly on the common omega while the left/right delta survives (an open
+	// inter-wheel diff must still allow left/right speed differences while turning).
+	const float Shift = GetAverageAngularVelocity() - CommonOmega;
+	if (LeftWheel)
+	{
+		LeftWheel->SetAngularVelocity(LeftWheel->GetAngularVelocity() - Shift);
+	}
+	if (RightWheel)
+	{
+		RightWheel->SetAngularVelocity(RightWheel->GetAngularVelocity() - Shift);
+	}
 }
 
 // ---------------------------------------------------------------------------

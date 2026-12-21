@@ -32,7 +32,7 @@ class UVehicleCameraData;
  *  - Axles added in a Blueprint are auto-discovered in BeginPlay, sorted front-to-back
  *    by local X, and the wheelbase is computed automatically (used for Ackermann).
  *  - Enhanced Input: Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle,
- *    DebugDrawToggle, CameraToggle, Look (mouse) and GamepadLook (right stick).
+ *    AxleDiffLockToggle, DebugDrawToggle, CameraToggle, Look (mouse) and GamepadLook (right stick).
  */
 UCLASS()
 class ROVER_API AVehiclePawn : public APawn
@@ -189,6 +189,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputAction> DiffLockToggle = nullptr;
 
+	/** Bool: pressed - toggle the inter-wheel (axle) differential locks (key J in the runtime fallback). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> AxleDiffLockToggle = nullptr;
+
 	/** Bool: pressed - toggle bShowDebugTelemetry on the whole rover. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputAction> DebugDrawToggle = nullptr;
@@ -225,6 +229,11 @@ public:
 
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
 	bool bHandbrakeActive = false;
+
+	/** True while the inter-wheel (axle) differential locks are engaged (J key toggle). Published
+	 *  to the physics thread through the control snapshot, then pushed into every axle. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Input")
+	bool bAxleDiffLocked = false;
 
 	// ------------------------------------------------------------------
 	// Debug
@@ -280,7 +289,8 @@ private:
 	 *  pending copy under ControlCommandCriticalSection inside Tick(); the physics thread swaps
 	 *  it out under the same lock at the top of AsyncPhysicsTickActor. Plain struct of PODs:
 	 *  no UObject pointers cross the boundary. Low range / center diff toggles stay single-bool
-	 *  writes on the powertrain (atomic-enough toggles, no tearing). */
+	 *  writes on the powertrain (atomic-enough toggles, no tearing); the axle diff lock state
+	 *  crosses inside the snapshot instead (the axles are pushed from the physics thread only). */
 	struct FVehicleControlCommand
 	{
 		/** Throttle command AFTER the reverse-as-brake routing, -1..1 (negative = reverse intent). */
@@ -294,6 +304,10 @@ private:
 
 		/** Handbrake hold state (parking brake axles). */
 		bool bHandbrake = false;
+
+		/** Inter-wheel (axle) differential lock state (J key): pushed into every axle each tick
+		 *  via Axle->SetAxleDiffLocked. */
+		bool bAxleDiffLocked = false;
 	};
 
 	FCriticalSection ControlCommandCriticalSection;
@@ -416,6 +430,12 @@ private:
 	void OnHandbrakeCompleted(const FInputActionValue& Value);
 	void OnLowRangeToggleStarted(const FInputActionValue& Value);
 	void OnDiffLockToggleStarted(const FInputActionValue& Value);
+	void OnAxleDiffLockToggleStarted(const FInputActionValue& Value);
+
+	/** Toggle the inter-wheel (axle) differential locks (J key): flips the game-thread state that
+	 *  PublishControlCommands publishes to the physics thread inside the control snapshot. */
+	void ToggleAxleDiffLock();
+
 	void OnDebugDrawToggleStarted(const FInputActionValue& Value);
 	void OnCameraToggleStarted(const FInputActionValue& Value);
 

@@ -344,7 +344,7 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 	DiagnosticMinTickDt = FMath::Min(DiagnosticMinTickDt, DeltaTime);
 	DiagnosticMaxTickDt = FMath::Max(DiagnosticMaxTickDt, DeltaTime);
 
-	// Swap out the latest control snapshot (four PODs under one light critical section per tick).
+	// Swap out the latest control snapshot (five PODs under one light critical section per tick).
 	FVehicleControlCommand Command;
 	{
 		FScopeLock ControlLock(&ControlCommandCriticalSection);
@@ -354,7 +354,8 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 	// 1) Synchronized multi-axle steering on the physics thread: every steerable axle scales the
 	//    SAME normalized command by its OWN MaxSteerAngleDeg (all steerable axles ramp to full
 	//    lock simultaneously) with its own effective wheelbase for the Ackermann split. The
-	//    smoothing itself ran on the game thread in UpdateSteering.
+	//    smoothing itself ran on the game thread in UpdateSteering. A NEGATIVE axle limit
+	//    mirrors the command (counter-phase rear steering).
 	for (int32 Index = 0; Index < Axles.Num(); ++Index)
 	{
 		UVehicleAxleComponent* Axle = Axles[Index];
@@ -396,10 +397,28 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 	{
 		if (Axle)
 		{
+			// Signed throttle snapshot for the wheels' standstill spin killer gate (released
+			// throttle only): an airborne wheel under throttle must keep spinning up to the
+			// free-spin rev limiter instead of decaying to rest mid-air.
+			Axle->SetThrottleCommand(Command.ThrottleCommand);
+			// Inter-wheel differential lock state from the control snapshot (J key): locked axles
+			// split torque 50/50 and hard-equalize their left/right wheel spins (diagonal
+			// hangout keeps driving off the loaded wheels).
+			Axle->SetAxleDiffLocked(Command.bAxleDiffLocked);
 			Axle->SetBrakeTorque(ServiceTorque);
 			Axle->SetHandbrakeTorque(AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
 			Axle->SimulateAxle(DeltaTime, ChassisPTBody);
 		}
+	}
+
+	// 5) Rigid center-differential coupling (K key), AFTER the wheel dynamics of this fixed
+	//    step: the powertrain weight-averages all driven axle spins into one CommonAxleOmega
+	//    and hard-syncs every driven axle to it (dog clutches chaining the axle pairs 1-2 / 3-4
+	//    through the transfer case). With the inter-wheel locks (J) engaged as well, all 8
+	//    wheels end this step at exactly the same CommonWheelOmega.
+	if (Powertrain)
+	{
+		Powertrain->ApplyCenterDiffLockCoupling();
 	}
 }
 
@@ -431,6 +450,7 @@ void AVehiclePawn::PublishControlCommands()
 	PendingControlCommand.BrakeCommand = BrakeCommand;
 	PendingControlCommand.SteerNormalized = SteeringInput;
 	PendingControlCommand.bHandbrake = bHandbrakeActive;
+	PendingControlCommand.bAxleDiffLocked = bAxleDiffLocked;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,10 +527,30 @@ void AVehiclePawn::ComputeWheelBase()
 	// anchor moves half a steerable span behind the rearmost steered axle - all steered axles
 	// then stay on the same-sign, proportional side of one common turn center (no counter-steer
 	// surprises, no per-axle clamp stagger).
+	// COUNTER-PHASE steering (the frontmost / rearmost steered axles carry OPPOSITE-sign
+	// MaxSteerAngleDeg, the rear group mirrors the command): the turn center must sit BETWEEN
+	// the two steering groups, so the anchor lands on the midpoint of the steered span. Each
+	// axle then feeds its own |distance| into the per-axle Ackermann split, and SetSteerAngle's
+	// inner/outer selection flips with the negative angle, giving the rear group the correctly
+	// mirrored Ackermann geometry.
 	const bool bRearAxleSteerable = (RearAxleIndex == RearSteerIndex);
-	const float AnchorXCm = bRearAxleSteerable
-								? RearSteerXCm - SteerSpanCm * 0.5f
-								: Axles[RearAxleIndex]->GetRelativeLocation().X;
+	const bool bCounterPhaseSteering =
+		(FrontSteerIndex != RearSteerIndex) &&
+		((Axles[FrontSteerIndex]->MaxSteerAngleDeg < 0.f) != (Axles[RearSteerIndex]->MaxSteerAngleDeg < 0.f));
+
+	float AnchorXCm = 0.f;
+	if (bCounterPhaseSteering)
+	{
+		AnchorXCm = (FrontSteerXCm + RearSteerXCm) * 0.5f;
+	}
+	else if (bRearAxleSteerable)
+	{
+		AnchorXCm = RearSteerXCm - SteerSpanCm * 0.5f;
+	}
+	else
+	{
+		AnchorXCm = Axles[RearAxleIndex]->GetRelativeLocation().X;
+	}
 
 	// Effective Ackermann wheelbase per steerable axle: its own distance to the anchor. The
 	// frontmost steered axle has the largest distance and becomes the reference, so WheelBaseCm
@@ -724,7 +764,7 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 {
 	// All assets assigned in the Blueprint child? Nothing to build.
 	if (DefaultMappingContext && ThrottleAction && BrakeAction && SteeringAction && HandbrakeAction && LowRangeToggle &&
-		DiffLockToggle && DebugDrawToggle && CameraToggle && LookAction && GamepadLookAction)
+		DiffLockToggle && AxleDiffLockToggle && DebugDrawToggle && CameraToggle && LookAction && GamepadLookAction)
 	{
 		return;
 	}
@@ -764,6 +804,11 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 		DiffLockToggle = NewObject<UInputAction>(this, TEXT("RuntimeDiffLockAction"), RF_Transient);
 		DiffLockToggle->ValueType = EInputActionValueType::Boolean;
 	}
+	if (!AxleDiffLockToggle)
+	{
+		AxleDiffLockToggle = NewObject<UInputAction>(this, TEXT("RuntimeAxleDiffLockAction"), RF_Transient);
+		AxleDiffLockToggle->ValueType = EInputActionValueType::Boolean;
+	}
 	if (!DebugDrawToggle)
 	{
 		DebugDrawToggle = NewObject<UInputAction>(this, TEXT("RuntimeDebugDrawAction"), RF_Transient);
@@ -787,7 +832,7 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 
 	// Keyboard layout: W/S throttle (S brakes while moving, reverse near a standstill),
 	// Space brake, LeftShift handbrake, A/D steering (A negated), L low range, K center diff
-	// lock, F3 debug telemetry, C camera, mouse look.
+	// lock, J inter-wheel (axle) diff lock, F3 debug telemetry, C camera, mouse look.
 	// Gamepad layout (racing conventions): RT throttle, LT brake/reverse, left stick steering,
 	// right stick camera orbit, R3 camera toggle, A handbrake, D-pad left/right transfer case
 	// toggles, View/Back debug telemetry.
@@ -813,6 +858,7 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 	MapKey(SteeringAction, EKeys::D, false);
 	MapKey(LowRangeToggle, EKeys::L, false);
 	MapKey(DiffLockToggle, EKeys::K, false);
+	MapKey(AxleDiffLockToggle, EKeys::J, false);
 	MapKey(DebugDrawToggle, EKeys::F3, false);
 	MapKey(CameraToggle, EKeys::C, false);
 
@@ -869,6 +915,10 @@ void AVehiclePawn::BindInputActions(UEnhancedInputComponent* Input)
 	if (DiffLockToggle)
 	{
 		Input->BindAction(DiffLockToggle, ETriggerEvent::Started, this, &AVehiclePawn::OnDiffLockToggleStarted);
+	}
+	if (AxleDiffLockToggle)
+	{
+		Input->BindAction(AxleDiffLockToggle, ETriggerEvent::Started, this, &AVehiclePawn::OnAxleDiffLockToggleStarted);
 	}
 	if (DebugDrawToggle)
 	{
@@ -949,6 +999,19 @@ void AVehiclePawn::OnDiffLockToggleStarted(const FInputActionValue& /*Value*/)
 	}
 }
 
+void AVehiclePawn::OnAxleDiffLockToggleStarted(const FInputActionValue& /*Value*/)
+{
+	ToggleAxleDiffLock();
+}
+
+void AVehiclePawn::ToggleAxleDiffLock()
+{
+	// Game-thread state flip only: the new value reaches the axles through the control snapshot
+	// (PublishControlCommands -> AsyncPhysicsTickActor -> Axle->SetAxleDiffLocked), never by a
+	// direct cross-thread write into the axle components.
+	bAxleDiffLocked = !bAxleDiffLocked;
+}
+
 void AVehiclePawn::OnDebugDrawToggleStarted(const FInputActionValue& /*Value*/)
 {
 	SetTelemetryEnabled(!bShowDebugTelemetry);
@@ -1018,9 +1081,11 @@ void AVehiclePawn::DrawPawnTelemetry() const
 	if (Powertrain)
 	{
 		const FString GearText = (Powertrain->CurrentGear == 0) ? TEXT("R") : FString::FromInt(Powertrain->CurrentGear);
-		Summary += FString::Printf(TEXT("\nRPM %.0f  Gear %s  Range %s  CenterDiff %s"), Powertrain->GetRPM(),
-								   *GearText, Powertrain->bLowRange ? TEXT("LOW") : TEXT("HIGH"),
-								   Powertrain->bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open"));
+		Summary += FString::Printf(
+			TEXT("\nRPM %.0f  Gear %s  Range %s  CenterDiff %s  AxleLock %s"), Powertrain->GetRPM(), *GearText,
+			Powertrain->bLowRange ? TEXT("LOW") : TEXT("HIGH"),
+			Powertrain->bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open"),
+			bAxleDiffLocked ? TEXT("ON") : TEXT("OFF"));
 	}
 
 	if (Powertrain && Powertrain->IsAutoBrakeHoldActive())

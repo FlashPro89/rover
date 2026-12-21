@@ -14,7 +14,7 @@ struct FPropertyChangedEvent;
 
 namespace Chaos
 {
-	class FRigidBodyHandle_Internal;
+class FRigidBodyHandle_Internal;
 }
 
 /**
@@ -24,7 +24,9 @@ namespace Chaos
  *    0.1-0.4 = independent with anti-roll bar force transfer,
  *    0.8-1.0 = solid axle beam behavior (shared compression / load).
  *  - Ackermann steering angle distribution (MaxSteerAngleDeg + AckermannFactor + WheelBaseCm).
- *  - Inter-wheel differential lock couples the left/right wheel spin states.
+ *  - Inter-wheel differential lock couples the left/right wheel spin states (J key).
+ *  - Center-lock coupling hooks (K key, powertrain-driven): a load-weighted sync weight and a
+ *    hard axle speed shift toward the powertrain's CommonAxleOmega (rigid axle-pair chain).
  *
  * Threading contract:
  *  - SetChassisPhysicsContext(): game thread (AVehiclePawn::BeginPlay) - caches the chassis
@@ -101,9 +103,14 @@ public:
 	// Steering
 	// ------------------------------------------------------------------
 
-	/** Max steer angle, degrees. 0 makes the axle non-steerable. */
+	/**
+	 * Max steer angle, degrees. 0 = non-steerable axle. The MAGNITUDE is the steering limit;
+	 * the SIGN is the response phase: positive = the axle steers in phase with the shared steer
+	 * command (front axles), negative = COUNTER-PHASE - the axle mirrors the command and turns
+	 * to the opposite side (rear axles of a counter-steering rig).
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Steering",
-			  meta = (ClampMin = "0", ClampMax = "60", UIMin = "0", UIMax = "60", Units = "deg"))
+			  meta = (ClampMin = "-60", ClampMax = "60", UIMin = "-60", UIMax = "60", Units = "deg"))
 	float MaxSteerAngleDeg = 0.f;
 
 	/** 0 = parallel steering, 1 = full Ackermann geometry. */
@@ -149,13 +156,37 @@ public:
 	 * Normalized steer command for this frame, -1..1. Every steerable axle scales the SAME
 	 * normalized command by its OWN MaxSteerAngleDeg, so multiple steerable axles always start,
 	 * ramp and reach full lock SIMULTANEOUSLY (synchronized multi-axle steering) while each axle
-	 * still respects its individual limit. WheelBaseCm is THIS axle's effective distance to the
-	 * turn-center anchor: it scales the left/right Ackermann split to the axle's real geometry.
+	 * still respects its individual limit. A NEGATIVE MaxSteerAngleDeg counter-steers: the axle
+	 * mirrors the shared command and reaches full lock at the same |command|. WheelBaseCm is THIS
+	 * axle's effective distance to the turn-center anchor: it scales the left/right Ackermann
+	 * split to the axle's real geometry.
 	 */
 	void SetSteerAngleNormalized(float NormalizedCommand, float WheelBaseCm);
 
+	/** Inter-wheel differential lock push (J key on the pawn, applied per async tick from the
+	 *  control snapshot). Locked axle = equal 50/50 drive torque split (SetDriveTorque is
+	 *  already symmetric) + HARD spin equalization in CoupleWheelSpeeds, so on a diagonal
+	 *  hangout the loaded wheels keep dragging the rover forward. */
+	void SetAxleDiffLocked(bool bLocked);
+
+	/** Rigid center-diff coupling push from UVehiclePowertrainComponent::ApplyCenterDiffLockCoupling
+	 *  (physics thread, AFTER this step's wheel dynamics): shift this axle's spin so its AVERAGE
+	 *  omega equals CommonOmega - the dog clutch between the axle pairs (1-2 / 3-4 through the
+	 *  transfer case). An open inter-wheel diff keeps its left/right delta (turning stays
+	 *  possible); with bAxleDiffLocked engaged as well both wheels are set EXACTLY to CommonOmega,
+	 *  so every wheel of the rover ends the step at the same CommonWheelOmega. */
+	void SyncAxleSpeedToCommon(float CommonOmega);
+
+	/** Center-lock sync weight of this axle: the sum of both wheels' normal loads with an
+	 *  unloaded floor, so a hanging axle still follows the rigid drivetrain speed. */
+	float GetCenterLockSyncWeight() const;
+
 	/** Drive torque command for this frame, N*m per wheel. */
 	void SetDriveTorque(float TorquePerWheelNm);
+
+	/** Signed throttle command snapshot (-1..1) for this frame, forwarded to both wheels: the
+	 *  released-throttle gate of the wheel's standstill spin killer. */
+	void SetThrottleCommand(float SignedThrottle);
 
 	/** Service brake torque command for this frame, N*m per wheel (ABS-capped per wheel). */
 	void SetBrakeTorque(float TorquePerWheelNm);
@@ -188,7 +219,8 @@ public:
 	int32 GetGroundedWheelCount() const;
 	bool IsSteerable() const
 	{
-		return MaxSteerAngleDeg > KINDA_SMALL_NUMBER;
+		// Negative limits steer too: the sign only flips the response phase (counter-steering).
+		return FMath::Abs(MaxSteerAngleDeg) > KINDA_SMALL_NUMBER;
 	}
 	bool IsDriven() const
 	{
@@ -259,7 +291,9 @@ private:
 	 *  L/R contact points, native kg*cm/s^2). */
 	void ApplyCouplingForces(float MaxForcePerWheelN, Chaos::FRigidBodyHandle_Internal* ChassisPTBody);
 
-	/** bAxleDiffLocked: blend the two wheel spin states toward each other. */
+	/** bAxleDiffLocked: HARD-equalize both wheel spins to their average ((Left + Right) * 0.5),
+	 *  no interpolation lag. Runs at the end of SimulateAxle, BEFORE the powertrain's center
+	 *  diff sync (ApplyCenterDiffLockCoupling), so both locks compose into one CommonWheelOmega. */
 	void CoupleWheelSpeeds(float DeltaTime);
 
 	/** Chassis FPhysicsActorHandle, cached on the game thread in SetChassisPhysicsContext. The

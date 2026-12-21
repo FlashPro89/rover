@@ -36,11 +36,16 @@ constexpr float StickCouplingRate = 40.0f;
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
 // Wheel RPM -> rad/s (2*PI/60): the airborne free-spin ceiling is tuned in RPM.
 constexpr float WheelRPMToRadPerS = PI / 30.0f;
-// Standstill spin killer: with no throttle demand below this surface speed (cm/s) the wheel
-// spin decays exponentially (rate, 1/s) instead of chasing the contact-velocity noise through
-// the STICK snap, so the tires stop sawing the ground on a standing rover.
+// Standstill spin killer: on a GROUNDED, LOADED wheel with NO throttle demand below this surface
+// speed (cm/s) the wheel spin decays exponentially (rate, 1/s) instead of chasing the contact-
+// velocity noise through the STICK snap, so the tires stop sawing the ground on a standing rover.
+// The grounded + released-throttle gates are LOAD-BEARING: an airborne (or unloaded) wheel never
+// sees a surface speed (SpeedAlongRollCmS stays 0), and under throttle a hanging wheel must keep
+// accelerating toward the MaxFreeSpinWheelRPM rev limiter instead of decaying to rest mid-air.
 constexpr float StandstillSpinKillSpeedCmPerS = 20.0f;
 constexpr float StandstillSpinKillRate = 15.0f;
+// Released-throttle deadzone (abs of the signed -1..1 command) for the standstill spin killer.
+constexpr float StandstillSpinKillThrottleThreshold = 0.01f;
 
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
@@ -126,6 +131,13 @@ void UVehicleWheelComponent::SetHandbrakeTorque(float NewtonMeters)
 	EnsureDefaultConfig();
 	// Uncapped by the service-brake ABS on purpose: the handbrake / auto-hold locks the wheel.
 	HandbrakeTorqueNm = FMath::Max(0.f, NewtonMeters);
+}
+
+void UVehicleWheelComponent::SetThrottleCommand(float SignedThrottle)
+{
+	// POD snapshot (physics thread) consumed by the standstill spin killer gate: the decay may
+	// only run while the throttle is RELEASED. An airborne wheel under throttle keeps spinning.
+	ThrottleCommand = FMath::Clamp(SignedThrottle, -1.f, 1.f);
 }
 
 void UVehicleWheelComponent::SetAngularVelocity(float RadiansPerSecond)
@@ -629,7 +641,14 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	// Standstill spin killer: with zero throttle demand and a near-zero surface speed the spin
 	// decays exponentially to rest instead of chasing the contact-velocity noise through the
 	// STICK snap - the wheels stop sawing the ground / vibrating the mesh on a standing rover.
-	if (FMath::Abs(DriveTorqueNm) <= KINDA_SMALL_NUMBER &&
+	// ONLY a grounded, LOADED wheel with the throttle RELEASED qualifies (abs(Throttle) < 0.01):
+	// airborne / unloaded wheels carry no surface speed (SpeedAlongRollCmS stays 0), so without
+	// the contact gate the decay fired in mid-air and froze a hanging wheel while W was held.
+	// Under throttle the free wheel keeps integrating DriveTorqueNm toward the airborne rev
+	// limiter (MaxFreeSpinWheelRPM) instead.
+	if (bIsGrounded && NormalLoadN > KINDA_SMALL_NUMBER &&
+		FMath::Abs(ThrottleCommand) < StandstillSpinKillThrottleThreshold &&
+		FMath::Abs(DriveTorqueNm) <= KINDA_SMALL_NUMBER &&
 		FMath::Abs(SpeedAlongRollCmS) < StandstillSpinKillSpeedCmPerS)
 	{
 		WheelAngularVelocity *= FMath::Exp(-StandstillSpinKillRate * SafeDt);

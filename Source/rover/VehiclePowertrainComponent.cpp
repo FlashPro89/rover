@@ -16,6 +16,17 @@ namespace
 constexpr float AutoHoldWheelRPM = 10.f;
 // Throttle deadzone around neutral for the auto brake hold engage / release checks.
 constexpr float AutoHoldThrottleThreshold = 0.05f;
+// Open center differential torque split weights: an axle keeps the full share while at least one
+// of its wheels is grounded; an axle hanging in the air keeps only the preload floor below. The
+// floor is a CONTRACT, not a tuning knob: an open diff must never starve an unloaded axle down to
+// zero torque - its wheels keep receiving base engine torque (spinning freely in the air under
+// throttle, capped by the wheel's MaxFreeSpinWheelRPM rev limiter) instead of stalling like a
+// real open diff fed through a zero-friction path.
+constexpr float OpenDiffGroundedAxleTorqueWeight = 2.0f;
+constexpr float OpenDiffAirborneAxleTorqueWeight = 0.25f;
+// Same preload floor for the engine-RPM wheel averaging: airborne axles still count toward the
+// derived engine speed, but axles with grounded wheels dominate the average.
+constexpr float AirborneAxleRpmWeight = 0.25f;
 
 /** Weighted average driven wheel speed (rad/s); grounded wheels dominate the weight. */
 float ComputeAverageWheelOmega(const TArray<TObjectPtr<UVehicleAxleComponent>>& InAxles)
@@ -29,7 +40,7 @@ float ComputeAverageWheelOmega(const TArray<TObjectPtr<UVehicleAxleComponent>>& 
 		{
 			continue;
 		}
-		const float Weight = (Axle->GetGroundedWheelCount() > 0) ? 1.f : 0.25f;
+		const float Weight = (Axle->GetGroundedWheelCount() > 0) ? 1.f : AirborneAxleRpmWeight;
 		WeightedSum += Axle->GetAverageAngularVelocity() * Weight;
 		WeightSum += Weight;
 	}
@@ -139,7 +150,15 @@ void UVehiclePowertrainComponent::ToggleLowRange()
 
 void UVehiclePowertrainComponent::SetCenterDiffLocked(bool bLocked)
 {
+	if (bCenterDiffLocked == bLocked)
+	{
+		return;
+	}
 	bCenterDiffLocked = bLocked;
+	// Rare game-thread event: log it so the toggle is observable in PIE (same style as the
+	// gearbox shift logs).
+	UE_LOG(LogTemp, Warning, TEXT("[ROVER] center diff: %s"),
+		   bLocked ? TEXT("LOCKED") : TEXT("open"));
 }
 
 void UVehiclePowertrainComponent::ToggleCenterDiffLock()
@@ -342,14 +361,18 @@ void UVehiclePowertrainComponent::DistributeDriveTorque(float /*DeltaTime*/)
 		return;
 	}
 
-	// Open center differential: weight the split by grounded wheels (torque follows grip).
+	// Open center differential: weight the split by grounded wheels (torque follows grip) with
+	// the airborne-axle preload floor: a hanging axle keeps receiving base engine torque (NEVER
+	// zero), so its wheels keep spinning in the air under throttle until they touch down again.
 	float WeightSum = 0.f;
 	TArray<float> Weights;
 	Weights.Init(0.f, AxleCount);
 	for (int32 Index = 0; Index < AxleCount; ++Index)
 	{
 		const UVehicleAxleComponent* Axle = DrivenAxles[Index];
-		const float Weight = (Axle && Axle->GetGroundedWheelCount() > 0) ? 2.f : 0.25f;
+		const float Weight = (Axle && Axle->GetGroundedWheelCount() > 0)
+								 ? OpenDiffGroundedAxleTorqueWeight
+								 : OpenDiffAirborneAxleTorqueWeight;
 		Weights[Index] = Weight;
 		WeightSum += Weight;
 	}
@@ -363,6 +386,57 @@ void UVehiclePowertrainComponent::DistributeDriveTorque(float /*DeltaTime*/)
 		if (UVehicleAxleComponent* Axle = DrivenAxles[Index])
 		{
 			Axle->SetDriveTorque(TotalWheelTorqueNm * Weights[Index] / WeightSum);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Center differential lock (rigid axle-pair coupling, physics thread)
+// ---------------------------------------------------------------------------
+
+void UVehiclePowertrainComponent::ApplyCenterDiffLockCoupling()
+{
+	// PHYSICS THREAD: called by AVehiclePawn::AsyncPhysicsTickActor AFTER the axle loop of this
+	// fixed step, so the sync reads the freshly integrated wheel spins and lands ON TOP of the
+	// per-axle inter-wheel coupling (CoupleWheelSpeeds). No DrawDebug* / UObject getters here.
+	CommonAxleOmega = 0.f;
+	if (!bCenterDiffLocked || DrivenAxles.Num() < 2)
+	{
+		return; // open center differential: the axle pairs stay speed-independent
+	}
+
+	// Load-weighted (inertia-equivalent) average of the driven axle spins: every wheel
+	// contributes its normal load with an unloaded floor, so grounded axles dominate the common
+	// drivetrain speed while a hanging axle is still dragged along by the rigid chain.
+	float WeightedSum = 0.f;
+	float WeightSum = 0.f;
+	for (const TObjectPtr<UVehicleAxleComponent>& AxlePtr : DrivenAxles)
+	{
+		const UVehicleAxleComponent* Axle = AxlePtr;
+		if (!Axle)
+		{
+			continue;
+		}
+		const float Weight = Axle->GetCenterLockSyncWeight();
+		WeightedSum += Axle->GetAverageAngularVelocity() * Weight;
+		WeightSum += Weight;
+	}
+	if (WeightSum <= KINDA_SMALL_NUMBER)
+	{
+		return; // no weightable axle: keep the current speeds this tick
+	}
+
+	// Rigid dog-clutch chain (center node + axle pairs 1-2 / 3-4): every driven axle's average
+	// spin is FORCED to the same CommonAxleOmega within one physics tick - no axle pair can keep
+	// spinning faster than another under load. With the inter-wheel locks (J) engaged as well,
+	// SyncAxleSpeedToCommon writes that exact omega into all 8 wheels (CommonWheelOmega).
+	const float CommonOmega = WeightedSum / WeightSum;
+	CommonAxleOmega = CommonOmega;
+	for (UVehicleAxleComponent* Axle : DrivenAxles)
+	{
+		if (Axle)
+		{
+			Axle->SyncAxleSpeedToCommon(CommonOmega);
 		}
 	}
 }
@@ -388,9 +462,12 @@ void UVehiclePowertrainComponent::DrawDebugTelemetry() const
 	const FVector TextLocation = RoverPawn->Chassis
 		? RoverPawn->Chassis->GetComponentTransform().TransformPosition(FVector(0.f, 0.f, 120.f))
 		: RoverPawn->GetActorLocation() + FVector(0.f, 0.f, 120.f);
+	// Locked center diff: the label also shows the rigid coupling's common drivetrain omega.
+	const FString CenterDiffText = bCenterDiffLocked
+									   ? FString::Printf(TEXT("LOCKED @%.1f rad/s"), CommonAxleOmega)
+									   : TEXT("open");
 	DrawDebugString(World, TextLocation,
 					FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s"), CurrentRPM, *GearText,
-									bLowRange ? TEXT("LOW") : TEXT("HIGH"),
-									bCenterDiffLocked ? TEXT("LOCKED") : TEXT("open")),
+									bLowRange ? TEXT("LOW") : TEXT("HIGH"), *CenterDiffText),
 					nullptr, FColor::Yellow, 0.f, true);
 }
