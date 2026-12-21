@@ -33,6 +33,8 @@ constexpr float StickSlipSnapRadPerS = 3.0f;
 constexpr float StickCouplingRate = 40.0f;
 // Deadzone (cm/s) that smooths the brake direction sign around a standstill.
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
+// Wheel RPM -> rad/s (2*PI/60): the airborne free-spin ceiling is tuned in RPM.
+constexpr float WheelRPMToRadPerS = PI / 30.0f;
 // Standstill spin killer: with no throttle demand below this surface speed (cm/s) the wheel
 // spin decays exponentially (rate, 1/s) instead of chasing the contact-velocity noise through
 // the STICK snap, so the tires stop sawing the ground on a standing rover.
@@ -628,6 +630,23 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		FMath::Abs(SpeedAlongRollCmS) < StandstillSpinKillSpeedCmPerS)
 	{
 		WheelAngularVelocity *= FMath::Exp(-StandstillSpinKillRate * SafeDt);
+	}
+
+	// ---------------------------------------------------------------
+	// Airborne spin governor: without a ground reaction torque the drive torque accelerates a
+	// free wheel FOREVER - the powertrain clamps its RPM display at MaxRPM, but the wheel omega
+	// itself grew unbounded while jumping / hanging over a grounded axle (thousands of rad/s in
+	// telemetry, a violent slip transient on landing, and a locked inter-wheel diff dragging the
+	// grounded sibling along). The cap pins the spin at the engine-redline equivalent through
+	// the drivetrain, like a rev limiter; 0 in MaxFreeSpinWheelRPM disables the cap. Grounded
+	// loaded wheels are untouched: their spin is owned by the STICK / SLIDE contact coupling.
+	// ---------------------------------------------------------------
+	const bool bFreeSpinning = !bIsGrounded || NormalLoadN <= KINDA_SMALL_NUMBER;
+	const float MaxFreeSpinRadPerS = Cfg.MaxFreeSpinWheelRPM * WheelRPMToRadPerS;
+	if (bFreeSpinning && MaxFreeSpinRadPerS > KINDA_SMALL_NUMBER &&
+		FMath::Abs(WheelAngularVelocity) > MaxFreeSpinRadPerS)
+	{
+		WheelAngularVelocity = FMath::Sign(WheelAngularVelocity) * MaxFreeSpinRadPerS;
 	}
 
 	// Telemetry slip reference: rolling speed of the last grounded substep (0 when airborne).

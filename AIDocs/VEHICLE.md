@@ -206,7 +206,11 @@ RPM выводится из средней угловой скорости ве�
   (меш синхронен кузову, в т.ч. при торможении до нуля), при большом слипе — быстрый
   interp (rate 40, сходимость 1–2 кадра: приземление, сброс газа после буксования);
 - **SLIDE** (круг насыщен: грязь, ручник): свободная интеграция + мягкое сцепление rate 12 —
-  пробуксовка/блокировка сохраняются (точка расширения под слип-кривую).
+  пробуксовка/блокировка сохраняются (точка расширения под слип-кривую);
+- **В воздухе / без нагрузки** (нет реакции грунта): свободное вращение ограничено потолком
+  `MaxFreeSpinWheelRPM` (дефолт 1650 RPM колеса ≈ красная линия через высшую передачу) —
+  рев-лимитер по знаку; без него момент газа разгонял ω бесконечно (RPM в powertrain клампится,
+  а ω колеса — нет). 0 = без потолка. Стоящие на земле нагруженные колёса не затрагиваются.
 Визуал: `TireMesh` (NoCollision) на дуге качания — вылет нарастает квадратично от сжатия,
 насыщается на полном ходу `TravelLengthCm`, величина жёстко ограничена `SwingArmArcMaxForwardCm`
 (0 = дуга выключена). `ArmLayout` задаёт плоскость дуги и смысл знака:
@@ -264,6 +268,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | `bServiceBrakeABS` | true | `BrakeABSGripUsage` | 0.9 |
 | `ArmLayout` | Longitudinal | `SwingArmArcMaxForwardCm` | 4 |
 | знак дуги: «+» = шарнир вперёд/внутрь, «−» = назад/наружу | — | `CamberAtFullTravelDeg` | 8 |
+| `MaxFreeSpinWheelRPM` (в воздухе) | 1650 | 0 = без ограничения |
 
 ---
 
@@ -276,7 +281,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 5400 / ShiftDown 1900 RPM, cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ |
+| **Wheel** | Rest 40 / Travel 24 см, Spring 4000 Н/см, Damper 400 Н/(см/с), BumpStop 30000, Capsule 16/10 см, R колеса 40 см, инерция 1.5, Crr 0.015, дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.

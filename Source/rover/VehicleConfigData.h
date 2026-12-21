@@ -222,6 +222,16 @@ public:
 			  meta = (ClampMin = "0.1", ClampMax = "1", UIMin = "0.5", UIMax = "1"))
 	float BrakeABSGripUsage = 0.9f;
 
+	/** Free-spin ceiling for a wheel with NO ground reaction (airborne or unloaded contact), RPM.
+	 *  With the throttle held in the air the drive torque would otherwise accelerate the spin
+	 *  without bound: the powertrain clamps its RPM display at MaxRPM, the wheel omega itself
+	 *  does not. The cap pins the spin at the engine-redline equivalent through the drivetrain,
+	 *  like a rev limiter (default = 6500 engine RPM / (0.9 top gear * 4.4 final drive) ~ 1650
+	 *  wheel RPM). 0 = uncapped (not recommended). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "5000", Units = "RPM"))
+	float MaxFreeSpinWheelRPM = 1650.f;
+
 	// ------------------------------------------------------------------
 	// Visual swing arm
 	// ------------------------------------------------------------------
