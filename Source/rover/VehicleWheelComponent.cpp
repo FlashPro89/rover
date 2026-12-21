@@ -259,21 +259,29 @@ const UVehicleWheelData& UVehicleWheelComponent::GetEffectiveConfig() const
 
 void UVehicleWheelComponent::CachePhysicalMaterial(UPhysicalMaterial* PhysMaterial)
 {
-	CachedPhysMaterial = PhysMaterial;
+	// PHYSICS THREAD (UpdateSuspensionSweep, per fixed async tick). Extract the tuning PODs
+	// once, right here, with a validity check: SimulateSuspension only ever reads the
+	// plain-float caches afterwards - the material UObject pointer itself is NOT stored
+	// (TWeakObjectPtr registration is game-thread-only state this thread must not touch).
 	if (PhysMaterial)
 	{
-		// Surface friction from the physical material under the contact patch.
-		SurfaceFriction = FMath::Max(PhysMaterial->Friction, 0.05f);
+		// Plain float read of the contact material (validity checked above): this mu drives
+		// the longitudinal grip, the lateral grip and the static-anchor breakaway ceiling.
+		const float MaterialFriction = PhysMaterial->Friction;
+		CurrentSurfaceFriction = FMath::Max(MaterialFriction, 0.05f);
 		const UVehicleWheelData& Cfg = GetEffectiveConfig();
 		RollingResistance = Cfg.RollingResistanceCurve
-								? FMath::Max(Cfg.RollingResistanceCurve->GetFloatValue(PhysMaterial->Friction), 0.f)
+								? FMath::Max(Cfg.RollingResistanceCurve->GetFloatValue(MaterialFriction), 0.f)
 								: 1.f;
 	}
 	else
 	{
-		SurfaceFriction = 1.f;
+		// Surface without an assigned UPhysicalMaterial (or airborne): neutral grip values.
+		CurrentSurfaceFriction = 1.f;
 		RollingResistance = 1.f;
 	}
+	// Game-thread-visible telemetry mirror of the physics-thread POD (plain float copy).
+	SurfaceFriction = CurrentSurfaceFriction;
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +348,12 @@ void UVehicleWheelComponent::UpdateSuspensionSweep(Chaos::FRigidBodyHandle_Inter
 	}
 
 	FCollisionQueryParams Params(TEXT("VehicleWheelSuspensionAsync"), bSweepComplex, CachedOwnerRaw);
+	// REQUIRED for surface grip: FCollisionQueryParams defaults bReturnPhysicalMaterial to
+	// FALSE, so FPhysicsInterface::GeomSweepSingle used to leave Hit.PhysMaterial null on every
+	// hit - CachePhysicalMaterial then reset mu to 1.0 forever and Phys Material Overrides on
+	// scene cubes (ice 0.05 / rock 1.15) had no effect on the tires. This flag switches on the
+	// engine-side extraction (ChaosInterface query conversion -> FHitResult::PhysMaterial).
+	Params.bReturnPhysicalMaterial = true;
 
 	FHitResult Hit;
 	const bool bHit = FPhysicsInterface::GeomSweepSingle(CachedWorldRaw, Shape, SweepRotation, Hit, Start, End,
@@ -352,6 +366,12 @@ void UVehicleWheelComponent::UpdateSuspensionSweep(Chaos::FRigidBodyHandle_Inter
 		bSweepHitCached = true;
 		CachedImpactPoint = Hit.ImpactPoint;
 		CachedImpactNormal = Hit.ImpactNormal.GetSafeNormal();
+		// UPhysicalMaterial extraction path: with Params.bReturnPhysicalMaterial = true the
+		// engine query conversion (ChaosInterface::ConvertQueryHit -> FHitResult) resolves the
+		// material of the hit shape (per-FaceIndex for multi-material shapes) into
+		// Hit.PhysMaterial. CachePhysicalMaterial dereferences it exactly once, under a null
+		// check, and stores only PODs (CurrentSurfaceFriction / RollingResistance) - this
+		// physics thread never holds a UObject pointer.
 		CachePhysicalMaterial(Hit.PhysMaterial.Get());
 		// For sweeps FHitResult::Distance is the distance traveled by the shape center. Subtract
 		// the extra sweep depth so the wheel center (and the tire mesh) ends up exactly
@@ -364,9 +384,10 @@ void UVehicleWheelComponent::UpdateSuspensionSweep(Chaos::FRigidBodyHandle_Inter
 		bSweepHitCached = false;
 		CachedImpactPoint = End;
 		CachedImpactNormal = -DownWorld;
-		CachedPhysMaterial = nullptr;
-		SurfaceFriction = 1.f;
-		RollingResistance = 1.f;
+		// No surface this tick: reset to NEUTRAL PODs (mu = 1.0, RR = 1.0) through the single
+		// caching path (covers surfaces whose blocking hit carried no UPhysicalMaterial too,
+		// so stale ice / rock multipliers cannot leak into an airborne substep).
+		CachePhysicalMaterial(nullptr);
 		SuspensionLengthCm = Cfg.RestLengthCm; // full droop
 	}
 
@@ -541,6 +562,12 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	// Effective brake torque of this substep: ABS-capped service brake + uncapped handbrake /
 	// auto-hold. Recomputed with the ABS cap below (grounded, loaded wheels only).
 	float TotalBrakeTorqueNm = BrakeTorqueNm + HandbrakeTorqueNm;
+	// Full-brake lock demand of this substep: set inside the ABS cap below when the RAW service
+	// demand reaches / exceeds the ABS modulation capacity ("full braking" - ABS stops
+	// modulating and the wheel locks instead of rolling with the ground). False while airborne /
+	// unloaded: those substeps lock through the brake-reached-zero path (the raw torque is not
+	// capped there).
+	bool bFullBrakeLockDemand = false;
 	float SpeedAlongRollCmS = 0.f; // hoisted: the standstill spin killer below reads it when airborne
 	if (bIsGrounded && NormalLoadN > KINDA_SMALL_NUMBER)
 	{
@@ -558,11 +585,18 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		float EffectiveServiceBrakeNm = BrakeTorqueNm;
 		if (Cfg.bServiceBrakeABS)
 		{
-			// Friction torque capacity, N*m: T = mu * Load * R / 100.
+			// Friction torque capacity, N*m: T = mu * Load * R / 100, where mu is the POD
+			// CurrentSurfaceFriction from the contact-patch UPhysicalMaterial: on ice (0.05)
+			// the ABS lets the brake saturate the patch much sooner, on rock (1.15) much later.
 			const float GripTorqueCapacityNm =
-				SurfaceFriction * NormalLoadN * WheelRadiusCm * NewtonsPerCmToNewtonMeters;
-			EffectiveServiceBrakeNm =
-				FMath::Min(EffectiveServiceBrakeNm, Cfg.BrakeABSGripUsage * GripTorqueCapacityNm);
+				CurrentSurfaceFriction * NormalLoadN * WheelRadiusCm * NewtonsPerCmToNewtonMeters;
+			const float AbsModulationCapNm = Cfg.BrakeABSGripUsage * GripTorqueCapacityNm;
+			// Full-brake lock demand: the RAW pedal torque at or above the ABS modulation
+			// capacity means the driver asks for more braking than the patch can take without
+			// saturation. ABS stops modulating and the wheel LOCKS (honest locked-wheel skid):
+			// on ice (mu 0.05) the capacity is tiny, so any meaningful pedal is "full".
+			bFullBrakeLockDemand = BrakeTorqueNm >= AbsModulationCapNm;
+			EffectiveServiceBrakeNm = FMath::Min(EffectiveServiceBrakeNm, AbsModulationCapNm);
 		}
 		TotalBrakeTorqueNm = EffectiveServiceBrakeNm + HandbrakeTorqueNm;
 
@@ -578,10 +612,16 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		RequestedForceN -=
 			RollingDirection * Cfg.RollingResistanceCoeff * RollingResistance * NormalLoadN;
 
-		// Friction circle: longitudinal and lateral demands share the available grip. Without the
-		// lateral term nothing resists sideways slip and the rover drifts like on ice: braking
-		// only fights the forward component of the velocity.
-		const float TractionLimitN = FMath::Max(SurfaceFriction * NormalLoadN, 0.f);
+		// Friction circle: longitudinal and lateral demands share the available grip. The mu
+		// of the circle is the POD CurrentSurfaceFriction extracted from the contact-patch
+		// UPhysicalMaterial during UpdateSuspensionSweep (no UObject reads inside this physics
+		// tick): ice (Friction 0.05) starves every budget below - the wheels spin up and the
+		// rover slides sideways - while rock (1.15) raises the whole circle. Without the lateral
+		// term nothing resists sideways slip and the rover drifts like on ice: braking only
+		// fights the forward component of the velocity.
+		const float LongitudinalGripN = FMath::Max(CurrentSurfaceFriction * NormalLoadN, 0.f);
+		const float LateralGripN = LongitudinalGripN; // one mu: both tire axes share the budget
+		const float TractionLimitN = FMath::Max(LongitudinalGripN, LateralGripN);
 
 		// ---------------------------------------------------------------
 		// Lateral stick anchor (static tread grip, brush model): a viscous lateral damper alone
@@ -640,11 +680,12 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 						   StickDenominator;
 
 			// Coulomb breakaway: the tread can never pull harder than the surface grip allows.
-			// MaxLateralGripN = EffectiveMu * NormalLoadN where EffectiveMu = SurfaceFriction
-			// (already taken from UPhysicalMaterial::Friction under the contact patch by
-			// CachePhysicalMaterial); the friction circle below still shares this budget with
-			// the longitudinal demand.
-			const float MaxLateralGripN = TractionLimitN;
+			// MaxLateralGripN = mu * NormalLoadN where mu = CurrentSurfaceFriction (the POD
+			// taken from UPhysicalMaterial::Friction under the contact patch by
+			// CachePhysicalMaterial during this tick's sweep): ice breaks the static anchor
+			// almost immediately, rock holds it far past the slope it used to. The friction
+			// circle below still shares this budget with the longitudinal demand.
+			const float MaxLateralGripN = LateralGripN;
 			const float OverForceN = FMath::Max(FMath::Abs(StickDemandN) - MaxLateralGripN, 0.f);
 			if (OverForceN > KINDA_SMALL_NUMBER)
 			{
@@ -671,16 +712,18 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 
 		// Contact regime of this substep for the spin integration below: the patch SLIDES when
 		// the longitudinal demand (or the combined demand) exceeds the friction circle.
-		bContactSliding = FMath::Abs(RequestedForceN) > TractionLimitN;
-		AppliedForceN = FMath::Clamp(RequestedForceN, -TractionLimitN, TractionLimitN);
+		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN;
+		AppliedForceN = FMath::Clamp(RequestedForceN, -LongitudinalGripN, LongitudinalGripN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
 		// Viscous lateral tire model blended with the stick brush: at a standstill the anchor
 		// spring supplies the STATIC friction force a pure damper cannot produce; above the
-		// rest threshold the stick fades out and the viscous saturation model takes over.
+		// rest threshold the stick fades out and the viscous saturation model takes over. The
+		// saturation slope and the clamp ride on the surface-friction lateral budget: on ice
+		// (mu 0.05) the wheel slides sideways almost freely, on rock (mu 1.15) it holds hard.
 		const float LateralDemandN =
-			(-LateralSpeedCmS * (TractionLimitN / LateralSaturationSpeed)) * (1.f - StickBlend) +
+			(-LateralSpeedCmS * (LateralGripN / LateralSaturationSpeed)) * (1.f - StickBlend) +
 			StickDemandN * StickBlend;
-		LateralForceN = FMath::Clamp(LateralDemandN, -TractionLimitN, TractionLimitN);
+		LateralForceN = FMath::Clamp(LateralDemandN, -LateralGripN, LateralGripN);
 		const float CombinedAbsN = FMath::Sqrt(AppliedForceN * AppliedForceN + LateralForceN * LateralForceN);
 		bContactSliding = bContactSliding || CombinedAbsN > TractionLimitN;
 		if (CombinedAbsN > TractionLimitN)
@@ -727,9 +770,34 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	WheelAngularVelocity -= FMath::Sign(WheelAngularVelocity) * BrakingDeltaOmega;
 
 	// ---------------------------------------------------------------
-	// Contact-patch coupling: STICK vs SLIDE.
+	// Brake lock gate: the handbrake (uncapped by design) and a full-brake demand (raw pedal at
+	// / above the ABS modulation capacity, see the cap above) must RIGIDLY hold the spin at
+	// zero unless the drive torque overpowers the brake torque. "Brake reached zero" locks too:
+	// once the brake torque has pulled the spin down to zero (any brake strength, airborne
+	// included) the static friction of the locked brakes keeps holding it there.
 	// ---------------------------------------------------------------
-	if (bIsGrounded && !bContactSliding)
+	const bool bThrottleOverpowersBrake =
+		FMath::Abs(DriveTorqueNm) > TotalBrakeTorqueNm + KINDA_SMALL_NUMBER;
+	const bool bBrakeReachedZero = TotalBrakeTorqueNm > KINDA_SMALL_NUMBER &&
+		FMath::Abs(WheelAngularVelocity) <= KINDA_SMALL_NUMBER;
+	const bool bBrakeLocksWheel = !bThrottleOverpowersBrake &&
+		(HandbrakeTorqueNm > KINDA_SMALL_NUMBER || bFullBrakeLockDemand || bBrakeReachedZero);
+
+	// ---------------------------------------------------------------
+	// Contact-patch coupling: LOCKED vs STICK vs SLIDE.
+	// ---------------------------------------------------------------
+	if (bBrakeLocksWheel)
+	{
+		// Locked brakes win the tug-of-war with the contact patch: pin the spin at zero and
+		// SKIP the rolling-speed couplings below. Without this gate the STICK snap / SLIDE
+		// FInterpTo re-spun a braked wheel back onto the chassis rolling speed every substep,
+		// so a handbrake / full-brake slide on ice kept the tire mesh creeping around instead
+		// of standing locked. A locked wheel slides on its contact patch (honest lock-up) and
+		// VisualSpinAngleDeg - integrated from WheelAngularVelocity at the bottom of this
+		// function - freezes with it while the chassis keeps sliding (locked-wheel skid).
+		WheelAngularVelocity = 0.f;
+	}
+	else if (bIsGrounded && !bContactSliding)
 	{
 		// STICK (demand inside the friction circle): static friction holds the patch, so the
 		// spin MUST equal the rolling speed. Snap exactly when the residual slip is small
@@ -789,11 +857,13 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	// Telemetry slip reference: rolling speed of the last grounded substep (0 when airborne).
 	LastRollingOmegaRadPerS = bIsGrounded ? RollingOmega : 0.f;
 
-	// Visual spin angle integrates on the PHYSICS thread (substep-accurate): with a sticking
-	// contact the accumulated angle equals the exact ground travel, so the tire mesh can never
-	// visibly slip against the chassis movement. UpdateVisualTransform only reads the angle.
+	// Visual spin angle integrates on the PHYSICS thread (substep-accurate), ALWAYS from the
+	// physical wheel angular velocity - never from the chassis travel speed: while the contact
+	// sticks the accumulated angle equals the exact ground travel, and while the handbrake /
+	// full brake locks the wheel (WheelAngularVelocity pinned to 0 above) the tire mesh
+	// honestly freezes and slides locked with the chassis. UpdateVisualTransform only reads it.
 	VisualSpinAngleDeg =
-		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity) * SafeDt, 360.f);
+		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity * SafeDt), 360.f);
 }
 
 // ---------------------------------------------------------------------------
@@ -983,8 +1053,9 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 		RegimeText += FString::Printf(TEXT(" +anchor %.1fcm"), LateralStickDeflectionCm);
 	}
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
-					FString::Printf(TEXT("Comp %d%%  Load %.0fN  W %.1f  slip %.1f  %s"),
-									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, WheelAngularVelocity,
-									WheelAngularVelocity - LastRollingOmegaRadPerS, *RegimeText),
+					FString::Printf(TEXT("Comp %d%%  Load %.0fN  mu %.2f  W %.1f  slip %.1f  %s"),
+									FMath::RoundToInt(Compression01 * 100.f), NormalLoadN, CurrentSurfaceFriction,
+									WheelAngularVelocity, WheelAngularVelocity - LastRollingOmegaRadPerS,
+									*RegimeText),
 					nullptr, FColor::White, 0.f, true);
 }

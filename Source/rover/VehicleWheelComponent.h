@@ -122,7 +122,8 @@ public:
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
 	float SteerAngleDeg = 0.f;
 
-	/** Friction multiplier from the physical material under the contact patch. */
+	/** Friction multiplier from the physical material under the contact patch. Game-thread
+	 *  mirror of the physics-thread POD CurrentSurfaceFriction (written once per sweep). */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Wheel|State")
 	float SurfaceFriction = 1.f;
 
@@ -272,7 +273,13 @@ private:
 	bool bLoggedFirstSweep = false;
 	FVector CachedImpactPoint = FVector::ZeroVector; // world space contact point
 	FVector CachedImpactNormal = FVector::UpVector;	 // world space contact normal
-	TWeakObjectPtr<UPhysicalMaterial> CachedPhysMaterial;
+	// Surface friction (mu) of the CURRENT contact patch: POD extracted ONCE from the
+	// UPhysicalMaterial hit by UpdateSuspensionSweep (the physics thread dereferences the
+	// material pointer exactly once, under a validity check in CachePhysicalMaterial; all
+	// consumers - SimulateSuspension grip budgets, telemetry mirror - read only this float).
+	// 1.0 when the surface has no UPhysicalMaterial or the wheel is airborne. No object /
+	// weak pointer is cached here: TWeakObjectPtr bookkeeping is game-thread-only state.
+	float CurrentSurfaceFriction = 1.f;
 
 	// Chassis-relative geometry cached ONCE on the game thread (CacheChassisLocalGeometry) and
 	// re-applied to the CURRENT chassis pose every async tick (thread-safe pipeline).
@@ -326,9 +333,11 @@ private:
 	bool bFreezeDamperNextSubstep = false;
 
 	// Integrated visual spin angle, degrees. Integrated on the PHYSICS thread inside
-	// SimulateSuspension (substep-accurate): while the contact sticks, the accumulated angle
-	// equals the exact ground travel, so the tire mesh cannot visibly slip against the chassis
-	// movement. UpdateVisualTransform only reads it.
+	// SimulateSuspension (substep-accurate), ALWAYS from the physical WheelAngularVelocity -
+	// never from the chassis travel speed: while the contact sticks the accumulated angle
+	// equals the exact ground travel, and while the handbrake / full brake locks the wheel
+	// (spin pinned to zero) the tire mesh honestly freezes and slides locked instead of
+	// creeping with the rolling-speed coupling. UpdateVisualTransform only reads it.
 	float VisualSpinAngleDeg = 0.f;
 
 	// Rolling speed reference of the last grounded substep, rad/s (0 when airborne): the
