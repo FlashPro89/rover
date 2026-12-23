@@ -78,12 +78,19 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel", Transient)
 	TObjectPtr<UVehicleWheelData> WheelConfig = nullptr;
 
-	/** Trace channel used by the suspension sweep. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
+	/**
+	 * Trace channel used by the suspension sweep. Pushed by the owning axle
+	 * (UVehicleAxleComponent::SweepChannel): read-only per wheel, configure it on the axle so
+	 * both sides always stay symmetric. Defaults to ECC_Visibility when never pushed.
+	 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel|Sweep", Transient)
 	TEnumAsByte<ECollisionChannel> SweepChannel = ECC_Visibility;
 
-	/** Sweep against complex (per-poly) collision instead of simple shapes. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Sweep")
+	/**
+	 * Sweep against complex (per-poly) collision instead of simple shapes. Pushed by the owning
+	 * axle (UVehicleAxleComponent::bSweepComplex): read-only per wheel, configure it on the axle.
+	 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Wheel|Sweep", Transient)
 	bool bSweepComplex = true;
 
 	/** Visual tire mesh pushed by the owning axle and applied to TireMesh (read-only per wheel). */
@@ -136,10 +143,12 @@ public:
 	// ------------------------------------------------------------------
 
 	/**
-	 * Symmetric configuration push from the owning axle (UVehicleAxleComponent::BeginPlay, runtime).
+	 * Symmetric configuration push from the owning axle (UVehicleAxleComponent::BeginPlay, runtime):
+	 * the shared tuning asset + tire mesh + sweep settings (channel, complex-trace flag).
 	 * A null asset resets this wheel to the shared transient defaults inside GetEffectiveConfig().
 	 */
-	void SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride);
+	void SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride,
+		TEnumAsByte<ECollisionChannel> InSweepChannel, bool bInSweepComplex);
 
 	/**
 	 * Side marker pushed by the owning axle for the RIGHT wheel: yaw the shared tire mesh 180 deg

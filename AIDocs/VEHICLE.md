@@ -178,13 +178,14 @@ RPM выводится из средней угловой скорости ве�
 Пара колёс создаётся как subobject'и и ставятся на ±`TrackWidthCm`/2 (**лево = −Y**;
 перестановка на BeginPlay и в `PostEditChangeProperty`).
 В `BeginPlay` (**до** `Super::BeginPlay()`) ось раздаёт обоим колёсам единую симметричную
-конфигурацию: `WheelData` + `TireMeshOverride` → `Wheel::SetAxleConfiguration()`.
+конфигурацию: `WheelData` + `TireMeshOverride` + настройки свипа (`SweepChannel`,
+`bSweepComplex`) → `Wheel::SetAxleConfiguration()`.
 Единый меш шины смоделирован лицевой стороной наружу в одну сторону, поэтому правому колесу
 ось дополнительно выставляет зеркальный разворот (`Wheel::SetTireMeshMirrored`, 180° вокруг
 собственной вертикальной оси меша, переключатель `bMirrorRightTireMesh`; только визуал —
 физика, спин и камбер не затронуты).
-Править колесо напрямую нельзя: его `WheelConfig`/`TireMeshOverride` — read-only
-(`VisibleAnywhere`, `Transient`), источник истины — ось. Свойства колёс **не мутируются**
+Править колесо напрямую нельзя: его `WheelConfig`/`TireMeshOverride`/`SweepChannel`/
+`bSweepComplex` — read-only (`VisibleAnywhere`, `Transient`), источник истины — ось. Свойства колёс **не мутируются**
 в `PostEditChangeProperty`/`OnRegister` (иначе `ensure` из панели Details).
 Функции: Ackermann-раздача углов (`AckermannFactor`, геометрия от TrackWidth + WheelBase,
 где WheelBase оси = её расстояние до якоря центра поворота, задаваемое пешкой; при 2+
@@ -203,6 +204,8 @@ RPM выводится из средней угловой скорости ве�
 | `WheelData` (`UVehicleWheelData`) | null → shared defaults | Единый ассет тюнинга для **обоих** колёс оси (push в BeginPlay); null = оба колеса на общих transient-дефолтах |
 | `TireMeshOverride` | null | Единый визуальный меш шины для обоих колёс (**без него колёса невидимы**) |
 | `bMirrorRightTireMesh` | true | Разворот меша **правого** колеса на 180° по вертикали (лицевая сторона наружу на обеих сторонах); выключить для бок-симметричного меша |
+| `SweepChannel` | **ECC_Visibility** | Канал свипа подвески, единый для **обоих** колёс оси (земля должна блокировать канал); на колесе — read-only зеркало |
+| `bSweepComplex` | true | Per-poly свип для **обоих** колёс оси; на колесе — read-only зеркало |
 | `TrackWidthCm` | 160 | Колея, колёса переставляются автоматически |
 | `MaxSteerAngleDeg` | **0** | 0 = ось не рулевая! Для передних осей задать 30–45 |
 | `AckermannFactor` | 0.6 | 0 = параллельно, 1 = чистый Ackermann |
@@ -300,8 +303,8 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|
 | `WheelConfig` (`UVehicleWheelData`) | null | **Read-only, `Transient`** — приходит с оси (`Axle::WheelData`, push в BeginPlay); null → общие transient-дефолты |
-| `SweepChannel` | **ECC_Visibility** | Земля должна блокировать этот канал |
-| `bSweepComplex` | true | Per-poly свип |
+| `SweepChannel` | **ECC_Visibility** | **Read-only, `Transient`** — приходит с оси (`Axle::SweepChannel`); земля должна блокировать канал |
+| `bSweepComplex` | true | **Read-only, `Transient`** — приходит с оси (`Axle::bSweepComplex`); per-poly свип |
 | `TireMeshOverride` | null | **Read-only** — меш шины задаётся на оси (`Axle::TireMeshOverride`), применяется в `SetAxleConfiguration` |
 
 `UVehicleWheelData` (подвеска / свип / шина / визуал):

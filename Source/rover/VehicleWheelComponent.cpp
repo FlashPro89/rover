@@ -98,12 +98,16 @@ UVehicleWheelComponent::UVehicleWheelComponent()
 // Commands (called by UVehicleAxleComponent / AVehiclePawn, game thread)
 // ---------------------------------------------------------------------------
 
-void UVehicleWheelComponent::SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride)
+void UVehicleWheelComponent::SetAxleConfiguration(UVehicleWheelData* InWheelData, UStaticMesh* InTireMeshOverride,
+	TEnumAsByte<ECollisionChannel> InSweepChannel, bool bInSweepComplex)
 {
 	// Unconditional assignment (null allowed): the axle is the single source of truth, so a null
 	// asset must reset BOTH wheels to the shared transient defaults and keep the pair symmetric.
+	// The sweep settings ride the same push: both sides always query the ground identically.
 	WheelConfig = InWheelData;
 	TireMeshOverride = InTireMeshOverride;
+	SweepChannel = InSweepChannel;
+	bSweepComplex = bInSweepComplex;
 
 	// Apply the tire mesh right away so the first rendered frame already shows it.
 	if (TireMesh && TireMeshOverride && TireMesh->GetStaticMesh() != TireMeshOverride)

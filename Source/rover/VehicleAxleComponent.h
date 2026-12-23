@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
+#include "Engine/EngineTypes.h"
 #include "Physics/PhysicsInterfaceDeclares.h"
 #include "VehicleAxleComponent.generated.h"
 
@@ -75,6 +76,18 @@ public:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Visual")
 	bool bMirrorRightTireMesh = true;
+
+	// ------------------------------------------------------------------
+	// Sweep (shared, pushed to BOTH wheels in BeginPlay)
+	// ------------------------------------------------------------------
+
+	/** Trace channel used by the suspension sweeps of BOTH wheels: the ground must block it. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Sweep")
+	TEnumAsByte<ECollisionChannel> SweepChannel = ECC_Visibility;
+
+	/** Sweep against complex (per-poly) collision instead of simple shapes, BOTH wheels. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Axle|Sweep")
+	bool bSweepComplex = true;
 
 	// ------------------------------------------------------------------
 	// Geometry

@@ -80,17 +80,18 @@ void UVehicleAxleComponent::ComputeHardForceCap()
 
 void UVehicleAxleComponent::ApplySharedWheelConfiguration()
 {
-	// Both wheels receive the SAME pointers, so the pair stays perfectly symmetric.
-	// Runtime only (BeginPlay): mutating the subobject properties inside PostEditChangeProperty
-	// or OnRegister would trip ensure() / dirty the package straight from the Details panel.
+	// Both wheels receive the SAME pointers / sweep settings, so the pair stays perfectly
+	// symmetric. Runtime only (BeginPlay): mutating the subobject properties inside
+	// PostEditChangeProperty or OnRegister would trip ensure() / dirty the package straight
+	// from the Details panel.
 	if (LeftWheel)
 	{
-		LeftWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+		LeftWheel->SetAxleConfiguration(WheelData, TireMeshOverride, SweepChannel, bSweepComplex);
 		LeftWheel->SetTireMeshMirrored(false); // left = shared tire mesh as modeled
 	}
 	if (RightWheel)
 	{
-		RightWheel->SetAxleConfiguration(WheelData, TireMeshOverride);
+		RightWheel->SetAxleConfiguration(WheelData, TireMeshOverride, SweepChannel, bSweepComplex);
 		// The shared tire mesh shows its molded face outwards on one side only: mirror the right
 		// one (visual-only 180 deg yaw) so the pair never exposes the backface from outside.
 		RightWheel->SetTireMeshMirrored(bMirrorRightTireMesh);
