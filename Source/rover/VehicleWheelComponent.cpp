@@ -40,6 +40,11 @@ constexpr float StandstillSpinKillSpeedCmPerS = 20.0f;
 constexpr float StandstillSpinKillRate = 15.0f;
 // Released-throttle deadzone (abs of the signed -1..1 command) for the standstill spin killer.
 constexpr float StandstillSpinKillThrottleThreshold = 0.01f;
+// Minimum torque (N*m) on ANY brake channel - the service brake (BrakeTorqueNm), or the axle's
+// handbrake channel (HandbrakeTorqueNm, which merges the parking handbrake and the automatic
+// brake hold) - that counts as "a brake is holding this wheel" for the braking / parking dead
+// lock at the very end of SimulateSuspension.
+constexpr float BrakeHoldTorqueNm = 0.01f;
 // Lateral stick anchor (static tread grip): speed band (cm/s) ABOVE the rest threshold
 // (UVehicleWheelData::LateralStickSpeedCmPerS) over which the stick brush force fades out into
 // the pure viscous lateral tire model. No force step at the mode boundary - the switch cannot
@@ -630,26 +635,70 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		const float TractionLimitN = FMath::Max(LongitudinalGripN, LateralGripN);
 
 		// ---------------------------------------------------------------
-		// Longitudinal slip gate: a wheel whose rim speed measurably differs from the ground
-		// speed is NOT sticking to the surface, no matter how small its torque demand is
-		// (a locked-diff axle dragging a loaded wheel at chassis standstill, the substep right
-		// after a handbrake release). Static friction cannot exist across a large slip, so
-		// beyond UVehicleWheelData::StickSlipThresholdCmPerS the patch is declared SLIDING
-		// and the kinetic friction force below fights the slip directly.
+		// Stick-zone ground reaction: inside the small-slip zone (|omega * R -
+		// SpeedAlongRollCmS| < UVehicleWheelData::StickSlipThresholdCmPerS) the ground supplies
+		// the EXACT longitudinal hold force that pins the wheel spin onto the rolling speed
+		// (SpeedAlongRollCmS / WheelRadiusCm) within THIS substep - true 1-to-1 rolling with no
+		// soapy launch overspin. The hold force is derived from the drive torque + spin error
+		// (a constraint solve, not an explicit slip spring), so it is unconditionally stable at
+		// the fixed async step and lands omega on the rolling speed in one tick no matter how
+		// stiff the reaction is. Breakaway honesty: the hold clamps at the friction limit
+		// MaxLongitudinalGripN (mu * LongitudinalGripScale * NormalLoadN) - traction demand
+		// above that limit saturates the contact patch and the wheel breaks away into honest
+		// wheelspin (stuck on a steep climb, mud burnout). Beyond the zone (deep slide) the
+		// patch saturates into plain kinetic friction against the slip direction: a wheel whose
+		// tread measurably slides over the surface (locked-diff axle dragging a loaded wheel at
+		// chassis standstill) can never behave as sticking.
 		// ---------------------------------------------------------------
 		const float LongitudinalSlipCmS = WheelAngularVelocity * WheelRadiusCm - SpeedAlongRollCmS;
-		const float StickSlipThresholdCmPerS = FMath::Max(Cfg.StickSlipThresholdCmPerS, 1.f);
-		const bool bStickSlipExceeded = FMath::Abs(LongitudinalSlipCmS) > StickSlipThresholdCmPerS;
-		// Kinetic sliding friction, direction opposing the slip: linear inside the stick band,
-		// saturating at the full mu * LongitudinalGripScale * NormalLoadN budget beyond it. The
-		// linear ramp keeps the force continuous at the stick / slide boundary (no bang-bang
-		// chatter at the fixed 60 Hz step) and doubles as the longitudinal tread brush spring
-		// that converges the wheel spin onto the rolling speed through the contact patch. This
-		// REPLACES the old STICK snap that overwrote the physical WheelAngularVelocity - and
-		// with it the visual spin angle - with SpeedAlongRollCmS / WheelRadiusCm even while the
-		// tire was measurably sliding over the ground.
-		RequestedForceN +=
-			FMath::Clamp(LongitudinalSlipCmS / StickSlipThresholdCmPerS, -1.f, 1.f) * LongitudinalGripN;
+		const float StickZoneSlipCmPerS = FMath::Max(Cfg.StickSlipThresholdCmPerS, 1.f);
+		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
+		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;
+		// Brake-pinned wheel (omega here is the START-OF-STEP value, before any brake action of
+		// this tick): a wheel held at ~zero spin cannot roll, so its contact patch is SLIDING by
+		// definition - route it into the kinetic branch below even while the slip speed is still
+		// inside the stick band. Without this override the stick hold would spin the pinned wheel
+		// back up onto the rolling speed and cancel the brake force at the patch, and the rover
+		// would creep on with frozen wheels instead of stopping.
+		const bool bBrakePinnedWheel =
+			(BrakeTorqueNm > BrakeHoldTorqueNm || HandbrakeTorqueNm > BrakeHoldTorqueNm) &&
+			FMath::Abs(WheelAngularVelocity) <= KINDA_SMALL_NUMBER;
+		const bool bInStickZone =
+			!bBrakePinnedWheel && FMath::Abs(LongitudinalSlipCmS) < StickZoneSlipCmPerS;
+		if (bInStickZone)
+		{
+			// Hold force that makes the wheel-side integration land omega exactly on
+			// RollingOmega: NetTorque = Drive - Brake - Applied * R must equal
+			// I * (Rolling - omega) / dt, hence Applied = demand + hold with
+			// hold = (Drive - Brake - I * (Rolling - omega) / dt) * 100 / R - demand.
+			// The brake torque enters the wheel-side balance OPPOSING the current spin
+			// direction, so the ground must supply the matching backward force at the patch -
+			// that force IS the braking force decelerating the chassis while the wheel keeps
+			// rolling 1-to-1 with the ground (no locked-wheel ski slide). The chassis receives
+			// the same force, so the pin is momentum-consistent (no kinematic snap, no invented
+			// energy). Torque -> force at a radius in cm: F = T * 100 / R
+			// (NewtonMetersPerCmToNewtons / WheelRadiusCm).
+			const float WheelInertiaKgm2 = FMath::Max(Cfg.WheelInertia, 0.01f);
+			const float BrakeTorqueSignedNm = (FMath::Abs(WheelAngularVelocity) > KINDA_SMALL_NUMBER)
+												   ? FMath::Sign(WheelAngularVelocity) * TotalBrakeTorqueNm
+												   : 0.f;
+			const float HoldForceN =
+				(DriveTorqueNm - BrakeTorqueSignedNm -
+					WheelInertiaKgm2 * (RollingOmega - WheelAngularVelocity) / SafeDt) *
+					NewtonMetersPerCmToNewtons / WheelRadiusCm -
+				RequestedForceN;
+			RequestedForceN += FMath::Clamp(HoldForceN, -LongitudinalGripN, LongitudinalGripN);
+		}
+		else
+		{
+			// Deep slide (rim slip beyond the stick band, or a brake-pinned wheel): saturated
+			// kinetic friction, direction opposing the slip. For a pinned wheel the slip is
+			// exactly -SpeedAlongRollCmS, so the patch force reads
+			// -Sign(Speed) * mu * Load against the chassis motion - the honest locked-wheel
+			// brake force that fades out smoothly around a standstill.
+			RequestedForceN +=
+				FMath::Clamp(LongitudinalSlipCmS / StickZoneSlipCmPerS, -1.f, 1.f) * LongitudinalGripN;
+		}
 
 		// ---------------------------------------------------------------
 		// Lateral stick anchor (static tread grip, brush model): a viscous lateral damper alone
@@ -741,10 +790,10 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 
 		// Contact regime of this substep for the spin integration below: the patch SLIDES when
 		// the longitudinal demand (or the combined demand) exceeds the friction circle, or
-		// when the rim-vs-ground slip itself broke the stick band (kinetic friction regime
+		// when the rim-vs-ground slip itself broke the stick zone (kinetic friction regime
 		// above) - a wheel cannot report stick while its tread measurably slides over the
 		// surface.
-		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN || bStickSlipExceeded;
+		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN || !bInStickZone;
 		AppliedForceN = FMath::Clamp(RequestedForceN, -LongitudinalGripN, LongitudinalGripN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
 		// Viscous lateral tire model blended with the stick brush: at a standstill the anchor
@@ -774,8 +823,6 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		// force + torque about the CoM, native kg*cm/s^2 units).
 		RoverPhysicsThread::AddForceAtPosition(ChassisPTBody, TireHorizontalForceVector, ContactPoint);
 
-		// Kinematic rolling speed (cm/s -> rad/s through the radius in cm).
-		RollingOmega = SpeedAlongRollCmS / WheelRadiusCm;
 	}
 	else
 	{
@@ -807,22 +854,31 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	// zero unless the drive torque overpowers the brake torque. "Brake reached zero" locks too:
 	// once the brake torque has pulled the spin down to zero (any brake strength, airborne
 	// included) the static friction of the locked brakes keeps holding it there.
+	//
+	// Near-standstill ONLY (SpeedAlongRollCmS stays 0 while airborne, so mid-air wheels still
+	// qualify): on the move the pins stay OFF - the brake torque of this step plus the
+	// brake-aware stick hold above decelerate the wheel AND the chassis together through the
+	// contact patch, so braked wheels keep rolling with the ground instead of freezing into a
+	// locked-wheel ski slide long before the rover has stopped.
 	// ---------------------------------------------------------------
 	const bool bThrottleOverpowersBrake =
 		FMath::Abs(DriveTorqueNm) > TotalBrakeTorqueNm + KINDA_SMALL_NUMBER;
 	const bool bBrakeReachedZero = TotalBrakeTorqueNm > KINDA_SMALL_NUMBER &&
 		FMath::Abs(WheelAngularVelocity) <= KINDA_SMALL_NUMBER;
-	const bool bBrakeLocksWheel = !bThrottleOverpowersBrake &&
+	// "Almost zero chassis speed" gate shared by both wheel-lock pins (this one and the
+	// braking / parking dead lock at the very end of the substep).
+	const bool bNearStandstillSpeed = FMath::Abs(SpeedAlongRollCmS) < StandstillSpinKillSpeedCmPerS;
+	const bool bBrakeLocksWheel = bNearStandstillSpeed && !bThrottleOverpowersBrake &&
 		(HandbrakeTorqueNm > KINDA_SMALL_NUMBER || bFullBrakeLockDemand || bBrakeReachedZero);
 
 	// ---------------------------------------------------------------
 	// Contact-patch coupling: LOCKED vs free spin. There is deliberately NO STICK branch here
 	// anymore: the physical wheel spin is NEVER overwritten with the chassis travel speed
-	// (SpeedAlongRollCmS / WheelRadiusCm). The kinetic slip friction applied at the patch above
-	// converges the spin onto the rolling speed on its own, and the visual spin angle at the
-	// bottom of this function always integrates the true omega - so a wheel that measurably
-	// slips spins visually too, locked-diff axles included (both wheels of one axle keep
-	// spinning at the same rate instead of one frozen "sticking" sibling).
+	// (SpeedAlongRollCmS / WheelRadiusCm). The stick-zone hold force / kinetic friction applied
+	// at the patch above converges the spin onto the rolling speed on its own, and the visual
+	// spin angle at the bottom of this function always integrates the true omega - so a wheel
+	// that measurably slips spins visually too, locked-diff axles included (both wheels of one
+	// axle keep spinning at the same rate instead of one frozen "sticking" sibling).
 	// ---------------------------------------------------------------
 	if (bBrakeLocksWheel)
 	{
@@ -876,16 +932,36 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		WheelAngularVelocity = FMath::Sign(WheelAngularVelocity) * MaxFreeSpinRadPerS;
 	}
 
+	// ---------------------------------------------------------------
+	// Braking / parking DEAD LOCK - the last word of the substep: with the throttle FULLY
+	// released (|Throttle| < 0.01), ANY brake channel engaging this wheel (the service brake,
+	// or the axle's handbrake channel that merges the parking handbrake and the automatic
+	// brake hold) AND the chassis already brought down to a near-standstill
+	// (|SpeedAlongRollCmS| < 20 cm/s), the spin is pinned at exactly zero, so braked and
+	// parked wheels never windmill or creep on the spot. The pin NEVER fires on the move:
+	// while the rover still rolls, the brakes stop the wheel AND the chassis together through
+	// the contact patch (the brake-aware stick hold above). Pinning early zeroed omega before
+	// the NEXT substep computed its tire forces, freezing the wheels into a locked-wheel ski
+	// slide long before the chassis had stopped. The visual spin integration below reads this
+	// state directly - the tire mesh freezes with the physics (honest lock-up at a standstill).
+	// ---------------------------------------------------------------
+	if (FMath::Abs(ThrottleCommand) < StandstillSpinKillThrottleThreshold &&
+		FMath::Abs(SpeedAlongRollCmS) < StandstillSpinKillSpeedCmPerS &&
+		(BrakeTorqueNm > BrakeHoldTorqueNm || HandbrakeTorqueNm > BrakeHoldTorqueNm))
+	{
+		WheelAngularVelocity = 0.f;
+	}
+
 	// Telemetry slip reference: rolling speed of the last grounded substep (0 when airborne).
 	LastRollingOmegaRadPerS = bIsGrounded ? RollingOmega : 0.f;
 
 	// Visual spin angle integrates on the PHYSICS thread (substep-accurate), ALWAYS from the
 	// physical wheel angular velocity and from NOTHING else - there is no stick branch that
 	// substitutes the chassis travel speed (SpeedAlongRollCmS / WheelRadiusCm) for the spin.
-	// While the contact honestly sticks, the slip-friction brush keeps omega on the rolling
-	// speed so the angle still tracks the ground travel; while the wheel slips or the
-	// handbrake / full brake locks it (omega pinned to 0 above), the mesh honestly spins or
-	// freezes with the physics. UpdateVisualTransform only reads it.
+	// While the contact honestly sticks, the stick-zone hold force keeps omega on the rolling
+	// speed so the angle tracks the ground travel 1-to-1; while the wheel slips, the mesh
+	// spins with the true surplus slip; and when a brake / handbrake / auto-hold dead-locks
+	// the wheel (pinned to 0 above), the mesh honestly freezes. UpdateVisualTransform reads it.
 	VisualSpinAngleDeg =
 		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity * SafeDt), 360.f);
 }

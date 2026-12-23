@@ -12,10 +12,15 @@
 namespace
 {
 // Wheel speed below which the auto brake hold may engage during the R <-> D delay (wheel RPM;
-// ~1.5 km/h at a 40 cm rolling radius).
-constexpr float AutoHoldWheelRPM = 10.f;
-// Throttle deadzone around neutral for the auto brake hold engage / release checks.
+// ~15 cm/s = 0.5 km/h at the default 62 cm rolling radius). The hold may only arm once the
+// rover has ALREADY rolled down to a near-standstill - never on the move.
+constexpr float AutoHoldWheelRPM = 2.3f;
+// RAW throttle deadzone for the auto brake hold RELEASE: any press beyond it (either
+// direction) kills the hold on the very first tick of the press.
 constexpr float AutoHoldThrottleThreshold = 0.05f;
+// SMOOTHED throttle gate for the auto brake hold ENGAGE (stricter than the release gate above,
+// so the hold arms only with the pedal fully back at neutral).
+constexpr float AutoHoldEngageThrottleThreshold = 0.01f;
 // Launch slip throttle gate (throttle in the direction of the engaged gear): above this demand
 // with slow wheels in gear 1 / R the clutch slips and the engine revs to the launch target.
 constexpr float LaunchSlipThrottleThreshold = 0.05f;
@@ -296,16 +301,13 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 	const bool bReverseIntent = CurrentThrottle < -AutoHoldThrottleThreshold;
 	const bool bDirectionRequested = (bReverseIntent && CurrentGear != 0) || (!bReverseIntent && CurrentGear == 0);
 
-	// Throttle toward the ENGAGED gear (gas in D forward / gas in R backward), keyed on the RAW
-	// input rather than the smoothed one: the smoothed value needs several async ticks to climb
-	// past the deadzone, during which the engage branch below would re-latch the hold and the
-	// auto-hold brake would fight the launch. The raw press releases the hold on the very first
-	// tick of the pedal press - even after a slight backward roll on the slope (~1 km/h keeps
-	// the wheels below the AutoHoldWheelRPM gate, so nothing may re-arm it under gas).
-	const bool bGearIsReverse = (CurrentGear == 0);
-	const bool bThrottleTowardGear = bGearIsReverse ? (RawThrottle < -AutoHoldThrottleThreshold)
-													: (RawThrottle > AutoHoldThrottleThreshold);
-	if (bAutoBrakeHold && bThrottleTowardGear)
+	// ANY raw throttle press beyond the deadzone (forward OR reverse, |RawThrottle| > 0.05)
+	// releases the auto brake hold instantly. Keyed on the RAW input rather than the smoothed
+	// one: the smoothed value needs several async ticks to climb past the deadzone, during
+	// which the auto-hold brake would fight the launch - the raw press must win on the very
+	// first tick of the pedal press, in either direction.
+	const bool bRawThrottlePressed = FMath::Abs(RawThrottle) > AutoHoldThrottleThreshold;
+	if (bAutoBrakeHold && bRawThrottlePressed)
 	{
 		bAutoBrakeHold = false;
 	}
@@ -320,12 +322,14 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 	{
 		DirectionShiftTimer = FMath::Max(0.f, DirectionShiftTimer - DeltaTime);
 
-		// Auto brake hold: throttle released while nearly stopped during the R <-> D delay
-		// engages the hold; it stays latched until a raw throttle press toward the engaged gear
-		// (release above). The same raw gate guards THIS branch, so a fresh gas press cannot
-		// re-latch the hold while its smoothed value is still inside the deadzone.
-		if (!bAutoBrakeHold && !bThrottleTowardGear && WheelRPM < AutoHoldWheelRPM &&
-			FMath::Abs(CurrentThrottle) < AutoHoldThrottleThreshold)
+		// Auto brake hold: throttle FULLY released (smoothed |Throttle| < 0.01, stricter than
+		// the release gate above) while the rover has ALREADY rolled down under the near-stop
+		// wheel speed (AutoHoldWheelRPM ~ 15 cm/s) engages the hold during the R <-> D delay;
+		// it stays latched until a raw throttle press in either direction (release above). The
+		// raw gate guards THIS branch too, so a fresh gas press cannot re-latch the hold while
+		// its smoothed value is still inside the deadzone.
+		if (!bAutoBrakeHold && !bRawThrottlePressed && WheelRPM < AutoHoldWheelRPM &&
+			FMath::Abs(CurrentThrottle) < AutoHoldEngageThrottleThreshold)
 		{
 			bAutoBrakeHold = true;
 		}

@@ -29,11 +29,16 @@ namespace Chaos
  *    micro-explosions on curbs, logs and rocks.
  *  - Hooke spring + damper with bump/rebound limits, accumulated straight into the solver body
  *    (Chaos::FRigidBodyHandle_Internal AddForce / AddTorque from the native async physics tick).
- *  - Slip-friction tire spin model: longitudinal rim-vs-ground slip beyond
- *    UVehicleWheelData::StickSlipThresholdCmPerS declares the contact patch SLIDING and applies
- *    kinetic friction (linear inside the stick band, saturated at mu * load beyond it); the
- *    physical WheelAngularVelocity is never overwritten with the chassis travel speed, so the
- *    visual spin angle always matches the true wheel spin (locked brakes freeze it honestly).
+ *  - Stick-zone tire model: inside |omega * R - ground speed| <
+ *    UVehicleWheelData::StickSlipThresholdCmPerS an implicit ground-reaction hold force pins
+ *    the wheel spin onto the rolling speed (exact 1-to-1 rolling, unconditionally stable at the
+ *    fixed async step); traction demand above mu * load breaks away into honest wheelspin and
+ *    beyond the zone the patch saturates into kinetic sliding friction. WheelAngularVelocity is
+ *    never kinematically overwritten with the chassis travel speed, so the visual spin angle
+ *    always matches the true wheel spin; with the throttle released, any brake channel engaged
+ *    (service brake / handbrake / auto-hold) AND the chassis nearly stopped (< 20 cm/s) the
+ *    wheel is dead-locked at zero spin - on the move the brakes decelerate the wheel AND the
+ *    chassis together through the contact patch (no locked-wheel ski slide while braking).
  *  - Simple ABS: the service brake is capped at a fraction of the available grip while rolling;
  *    handbrake / auto-hold bypass the cap (they lock the wheel by design).
  *  - Lateral stick anchor (brush model): while grounded, loaded and nearly at rest a virtual

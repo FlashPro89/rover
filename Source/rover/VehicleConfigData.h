@@ -213,15 +213,15 @@ public:
 			  meta = (ClampMin = "0.1", ClampMax = "3.0"))
 	float LongitudinalGripScale = 1.0f;
 
-	/** Longitudinal stick / slide slip threshold, cm/s: how far the rim speed
-	 *  (WheelAngularVelocity * WheelRadiusCm) may differ from the ground speed
-	 *  (SpeedAlongRollCmS) before the contact patch is declared SLIDING and the kinetic
-	 *  friction force kicks in against the slip direction (linear inside the band, saturated
-	 *  at the mu * load budget beyond it). A wheel beyond this threshold can never report or
-	 *  behave as sticking - it slides honestly and its tire mesh spins with the true omega. */
+	/** Small-slip STICK ZONE boundary, cm/s: how far the rim speed (WheelAngularVelocity *
+	 *  WheelRadiusCm) may differ from the ground speed (SpeedAlongRollCmS) while the implicit
+	 *  ground-reaction hold force pins the wheel spin onto the rolling speed (true 1-to-1
+	 *  rolling, no launch overspin). Inside the zone breakaway into honest wheelspin happens
+	 *  only when the traction demand exceeds the mu * load limit; beyond the zone the contact
+	 *  patch saturates into kinetic sliding friction against the slip direction. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
-			  meta = (ClampMin = "1", UIMin = "10", UIMax = "100", Units = "cm/s"))
-	float StickSlipThresholdCmPerS = 20.f;
+			  meta = (ClampMin = "1", UIMin = "20", UIMax = "300", Units = "cm/s"))
+	float StickSlipThresholdCmPerS = 120.f;
 
 	/** Lateral grip multiplier (side force AND the static stick-anchor breakaway ceiling):
 	 *  scales the surface mu of the lateral force budget. 1 = stock grip from the physical

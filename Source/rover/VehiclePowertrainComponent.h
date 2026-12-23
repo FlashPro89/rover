@@ -136,7 +136,8 @@ public:
 	float CurrentThrottle = 0.f;
 
 	/** True while the auto brake hold keeps the stopped rover in place with brake torque
-	 *  (engaged during the R <-> D shift delay with released throttle; released by gas). */
+	 *  (engaged during the R <-> D shift delay only AFTER the rover stopped below ~15 cm/s with
+	 *  the throttle fully released; released instantly by any raw throttle press > 0.05). */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
 	bool bAutoBrakeHold = false;
 
