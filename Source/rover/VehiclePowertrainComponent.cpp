@@ -16,6 +16,9 @@ namespace
 constexpr float AutoHoldWheelRPM = 10.f;
 // Throttle deadzone around neutral for the auto brake hold engage / release checks.
 constexpr float AutoHoldThrottleThreshold = 0.05f;
+// Launch slip throttle gate (throttle in the direction of the engaged gear): above this demand
+// with slow wheels in gear 1 / R the clutch slips and the engine revs to the launch target.
+constexpr float LaunchSlipThrottleThreshold = 0.05f;
 // Open center differential torque split weights: an axle keeps the full share while at least one
 // of its wheels is grounded; an axle hanging in the air keeps only the preload floor below. The
 // floor is a CONTRACT, not a tuning knob: an open diff must never starve an unloaded axle down to
@@ -201,6 +204,15 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 	const UVehicleEngineData& Engine = GetEngineConfig();
 	const UVehicleTransmissionData& Trans = GetTransmissionConfig();
 
+	// Torque production follows the throttle in the direction of the ENGAGED gear: forward gears
+	// use positive throttle, reverse uses the magnitude of the negative throttle (the negative
+	// reverse gear ratio inverts the direction downstream). Without the reverse branch, holding
+	// S never produces reverse drive torque - the closed-throttle engine braking torque leaks
+	// through R as a small FORWARD push instead of propelling the rover backwards.
+	const bool bInReverseGear = (CurrentGear == 0);
+	const float Throttle01 =
+		bInReverseGear ? FMath::Max(0.f, -CurrentThrottle) : FMath::Max(0.f, CurrentThrottle);
+
 	// Engine RPM = wheel omega * gear ratio * final drive * low range.
 	float GearRatio = Trans.ReverseGearRatio;
 	if (CurrentGear > 0)
@@ -212,11 +224,34 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 	const float TotalRatio = GearRatio * Trans.FinalDriveRatio * RangeMultiplier;
 
 	const float WheelOmega = ComputeAverageWheelOmega(DrivenAxles);
-	const float TargetRPM = FMath::Abs(WheelOmega * TotalRatio) * RadiansPerSecondToRPM;
+	const float WheelDrivenEngineRPM = FMath::Abs(WheelOmega * TotalRatio) * RadiansPerSecondToRPM;
 
-	// Smooth toward the derived engine speed, clamped to the working range.
-	CurrentRPM = FMath::FInterpTo(CurrentRPM, TargetRPM, DeltaTime, Engine.RPMInterpolationSpeed);
+	// ------------------------------------------------------------------
+	// Launch under load (slipping clutch / torque converter): gear 1 / R + throttle in the
+	// engaged gear + wheels still slow. Without this region a hill launch clamps CurrentRPM to
+	// IdleRPM (the standing wheels derive 0 RPM), which parks the torque sample at the bottom
+	// of the curve - the rover cannot develop its peak launch torque against the slope.
+	// ------------------------------------------------------------------
+	const bool bLaunchGear = bInReverseGear || (CurrentGear == 1);
+	const float TargetLaunchRPM = FMath::Lerp(LaunchTargetRPMMin, LaunchTargetRPMMax, Throttle01);
+	bClutchSlipping = bLaunchGear && Throttle01 > LaunchSlipThrottleThreshold &&
+					  WheelDrivenEngineRPM < TargetLaunchRPM;
+
+	// Slip mode: the engine free-revs toward the throttle-dependent launch target (1100..2600
+	// RPM by default), lifting the torque sample into the peak band. Coupled mode: keep deriving
+	// the engine speed from the wheels as before.
+	const float RPMTarget = bClutchSlipping ? TargetLaunchRPM : WheelDrivenEngineRPM;
+	const float RPMInterpSpeed = bClutchSlipping ? LaunchRevInterpSpeed : Engine.RPMInterpolationSpeed;
+	CurrentRPM = FMath::FInterpTo(CurrentRPM, RPMTarget, DeltaTime, RPMInterpSpeed);
 	CurrentRPM = FMath::Clamp(CurrentRPM, Engine.IdleRPM, Engine.MaxRPM);
+
+	// Clutch coupling: floor at the stall point, linear ramp to a full lock across
+	// ClutchCouplingSpanRPM. The torque converter multiplier fades from the stall value (x1.6)
+	// to x1.0 as the coupling closes; outside the slip region the chain is rigid (multiplier 1).
+	ClutchCoupling = FMath::Clamp((CurrentRPM - ClutchCouplingStartRPM) / FMath::Max(ClutchCouplingSpanRPM, 1.f),
+								  ClutchCouplingMin, 1.f);
+	const float TorqueConverterMult =
+		bClutchSlipping ? FMath::Lerp(TorqueConverterStallMult, 1.f, ClutchCoupling) : 1.f;
 
 	// Engine torque: designer curve (X = RPM, Y = N*m) with a safe linear fallback.
 	float TorqueNm = 0.f;
@@ -232,15 +267,6 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 		TorqueNm = 150.f + 150.f * FMath::Sin(X * PI);
 	}
 
-	// Torque production follows the throttle in the direction of the ENGAGED gear: forward gears
-	// use positive throttle, reverse uses the magnitude of the negative throttle (the negative
-	// reverse gear ratio inverts the direction downstream). Without the reverse branch, holding
-	// S never produces reverse drive torque - the closed-throttle engine braking torque leaks
-	// through R as a small FORWARD push instead of propelling the rover backwards.
-	const bool bInReverseGear = (CurrentGear == 0);
-	const float Throttle01 =
-		bInReverseGear ? FMath::Max(0.f, -CurrentThrottle) : FMath::Max(0.f, CurrentThrottle);
-
 	// Engine braking fades to zero at idle: a standing rover no longer spins the engine above
 	// idle, and a constant idle-level braking torque through the gearbox would fight a full
 	// stop and creep the chassis instead of holding zero speed.
@@ -248,8 +274,11 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 		FMath::Clamp((CurrentRPM - Engine.IdleRPM) / FMath::Max(Engine.MaxRPM - Engine.IdleRPM, 1.f), 0.f, 1.f);
 	const float EngineBrakeNm = (1.f - Throttle01) * Engine.EngineBrakingTorqueNm * EngineBrakeFactor;
 
-	CurrentEngineTorqueNm =
-		FMath::Clamp(TorqueNm * Throttle01 - EngineBrakeNm, -Engine.EngineBrakingTorqueNm, FMath::Max(TorqueNm, 0.f));
+	// Torque converter multiplication applies ONLY inside the slip region: past the lock point
+	// (coupling = 1) the multiplier is exactly 1 and this is the plain rigid-chain torque.
+	const float EffectiveTorqueNm = TorqueNm * TorqueConverterMult;
+	CurrentEngineTorqueNm = FMath::Clamp(EffectiveTorqueNm * Throttle01 - EngineBrakeNm,
+										 -Engine.EngineBrakingTorqueNm, FMath::Max(EffectiveTorqueNm, 0.f));
 }
 
 void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
@@ -267,8 +296,16 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 	const bool bReverseIntent = CurrentThrottle < -AutoHoldThrottleThreshold;
 	const bool bDirectionRequested = (bReverseIntent && CurrentGear != 0) || (!bReverseIntent && CurrentGear == 0);
 
-	// Any throttle touch (forward or reverse) releases the auto brake hold.
-	if (bAutoBrakeHold && FMath::Abs(CurrentThrottle) >= AutoHoldThrottleThreshold)
+	// Throttle toward the ENGAGED gear (gas in D forward / gas in R backward), keyed on the RAW
+	// input rather than the smoothed one: the smoothed value needs several async ticks to climb
+	// past the deadzone, during which the engage branch below would re-latch the hold and the
+	// auto-hold brake would fight the launch. The raw press releases the hold on the very first
+	// tick of the pedal press - even after a slight backward roll on the slope (~1 km/h keeps
+	// the wheels below the AutoHoldWheelRPM gate, so nothing may re-arm it under gas).
+	const bool bGearIsReverse = (CurrentGear == 0);
+	const bool bThrottleTowardGear = bGearIsReverse ? (RawThrottle < -AutoHoldThrottleThreshold)
+													: (RawThrottle > AutoHoldThrottleThreshold);
+	if (bAutoBrakeHold && bThrottleTowardGear)
 	{
 		bAutoBrakeHold = false;
 	}
@@ -284,8 +321,11 @@ void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 		DirectionShiftTimer = FMath::Max(0.f, DirectionShiftTimer - DeltaTime);
 
 		// Auto brake hold: throttle released while nearly stopped during the R <-> D delay
-		// engages the hold; it stays latched until the next throttle touch (release above).
-		if (!bAutoBrakeHold && WheelRPM < AutoHoldWheelRPM && FMath::Abs(CurrentThrottle) < AutoHoldThrottleThreshold)
+		// engages the hold; it stays latched until a raw throttle press toward the engaged gear
+		// (release above). The same raw gate guards THIS branch, so a fresh gas press cannot
+		// re-latch the hold while its smoothed value is still inside the deadzone.
+		if (!bAutoBrakeHold && !bThrottleTowardGear && WheelRPM < AutoHoldWheelRPM &&
+			FMath::Abs(CurrentThrottle) < AutoHoldThrottleThreshold)
 		{
 			bAutoBrakeHold = true;
 		}
@@ -463,11 +503,15 @@ void UVehiclePowertrainComponent::DrawDebugTelemetry() const
 		? RoverPawn->Chassis->GetComponentTransform().TransformPosition(FVector(0.f, 0.f, 120.f))
 		: RoverPawn->GetActorLocation() + FVector(0.f, 0.f, 120.f);
 	// Locked center diff: the label also shows the rigid coupling's common drivetrain omega.
+	// Launch slip indicator: active slip region + the live torque converter multiplier.
+	const FString LaunchText = bClutchSlipping
+		? FString::Printf(TEXT("  LAUNCH x%.2f"), FMath::Lerp(TorqueConverterStallMult, 1.f, ClutchCoupling))
+		: TEXT("");
 	const FString CenterDiffText = bCenterDiffLocked
 									   ? FString::Printf(TEXT("LOCKED @%.1f rad/s"), CommonAxleOmega)
 									   : TEXT("open");
 	DrawDebugString(World, TextLocation,
-					FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s"), CurrentRPM, *GearText,
-									bLowRange ? TEXT("LOW") : TEXT("HIGH"), *CenterDiffText),
+					FString::Printf(TEXT("RPM %.0f  Gear %s  Range %s  CenterDiff %s%s"), CurrentRPM, *GearText,
+									bLowRange ? TEXT("LOW") : TEXT("HIGH"), *CenterDiffText, *LaunchText),
 					nullptr, FColor::Yellow, 0.f, true);
 }

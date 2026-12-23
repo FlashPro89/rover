@@ -127,7 +127,9 @@ public:
 	float ReverseEngageSpeedKmh = 1.f;
 
 	/** Auto brake hold torque per wheel, N*m. The powertrain engages the hold during the R <-> D
-	 *  shift delay at a standstill with released throttle; any throttle touch releases it. */
+	 *  shift delay at a standstill with released throttle; a raw throttle press toward the
+	 *  engaged gear releases it on the very first tick (a launch on a slope never fights it,
+	 *  even after a slight backward roll). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Brakes",
 			  meta = (ClampMin = "0", UIMin = "500", UIMax = "20000"))
 	float AutoBrakeHoldTorqueNm = 3000.f;

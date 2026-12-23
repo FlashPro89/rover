@@ -57,8 +57,8 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
    1) Рулевая раздача: каждой рулевой оси Axle->SetSteerAngleNormalized(Steer, WheelBase оси)
       (Ackermann L/R внутри оси; все рулевые оси доходят до полного выворота одновременно)
    2) Powertrain->SetThrottle + UpdatePowertrain(dt): сглаживание газа -> UpdateGearing (авто-КПП,
-      R при WheelRPM < 60, auto brake hold) -> UpdateEngineRPM (omega колёс x КПП x главная x LOW
-      -> RPM -> FInterpTo -> clamp Idle..Max -> TorqueCurve - торможение двигателем)
+      R при WheelRPM < 60, auto brake hold: снятие по СЫРОМУ газу в сторону включённой передачи, зацепление под тем же гейтом) -> UpdateEngineRPM (omega колёс x КПП x главная x LOW
+      -> WheelDrivenEngineRPM -> [режим трогания: газ + медленные колёса на R/1 - сцепление проскальзывает, RPM к цели Lerp(1100, 2600, Throttle), момент x гидротрансформатор 1.6..1.0] -> RPM -> FInterpTo -> clamp Idle..Max -> TorqueCurve - торможение двигателем)
       -> DistributeDriveTorque (split: bCenterDiffLocked -> поровну; open -> по весу "на земле"
          с преднатягом 0.25 для вывешенной оси - момент на вывешенное колесо НЕ обнуляется)
       -> Axle->SetDriveTorque() -> Wheel::SetDriveTorque()
@@ -81,7 +81,7 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
          В ХАРДПОИНТ (верхняя опора стойки); продольные (drive - brake - rolling resistance) +
          боковые силы -> AddForce + AddTorque В CONTACT POINT (полная тяга при старте с места;
          боковое сцепление = вязкая модель + stick-якорь покоя: ниже 60 см/с щётка протектора держит
-         статику (потолок мю·Load, при срыве якорь ползёт за колесом), выше - чистая вязкость); все силы в нативных
+         статику (потолок мю·LateralGripScale·Load, при срыве якорь ползёт за колесом), выше - чистая вязкость); все силы в нативных
          кг·см/с² (Н × 100) и аккумулируются в солвер-тело ТЕКУЩЕГО сабстепа;
          интеграция omega (STICK/SLIDE как раньше), spin-угол визуала интегрируется здесь же
       c. Axle->ApplyCouplingForces - AxleDependency (ARB 0.1-0.4, solid beam 0.8-1.0 x2),
@@ -169,12 +169,42 @@ RPM выводится из средней угловой скорости ве�
 → авто-КПП (R/1..N, ShiftUp/Down RPM, cooldown; реверс только при WheelRPM < 60;
   порог = жёсткая скорость per gear, т.к. RPM выведен из колёс: 3200 RPM ≈ 45 км/ч на 1-й при r = 62 см)
 → раздатка LOW/HIGH → межосевой дифференциал → раздача по осям с `bDriven = true`:
-при `bCenterDiffLocked` поровну, иначе по весу «колёса на земле».
+при `bCenterDiffLocked` поровну, иначе по весу «колёса на землю».
+
+**Трогание с места под нагрузкой (проскальзывающее сцепление / гидротрансформатор).** Включённая
+передача R или 1 + газ в сторону передачи (`Throttle01 > 0.05` по сглаженному газу) + медленные
+колёса (`WheelDrivenEngineRPM < TargetLaunchRPM = Lerp(1100, 2600, Throttle01)`) = режим трогания
+(`bClutchSlipping = true`): `CurrentRPM` НЕ зажимается к холостым 800 от стоящих колёс, а плавно
+раскручивается к цели трогания (`FInterpTo` со скоростью `LaunchRevInterpSpeed`) — момент
+семплируется из зоны пика кривой. Передача момента на вал идёт с множителем гидротрансформатора:
+`ClutchCoupling = Clamp((RPM − 850) / 1400, 0.25, 1)`, `TorqueConverterMult = Lerp(1.6, 1.0, ClutchCoupling)`
+(×1.45 в глубоком стопе → ×1.0 при блокировке; вне режима трогания множитель строго 1 — жёсткая цепь).
+Как только колёсные RPM догоняют цель трогания, режим гаснет без скачка: и цель оборотов, и
+множитель в точке перехода непрерывны. Телеметрия павна показывает `LAUNCH x1.45`; для HUD/BP —
+`bClutchSlipping` и `ClutchCoupling` (Transient, BlueprintReadOnly).
+
+**Auto brake hold — мгновенный сброс газом.** Снятие keyed на СЫРОМ вводе (`RawThrottle` — это
+команда ПОСЛЕ reverse-as-brake маршрутизации): газ в сторону ВКЛЮЧЁННОЙ передачи (W в D / S в R)
+снимает холд в первый же тик нажатия, не дожидаясь сглаженного `CurrentThrottle` (раньше за тики
+набора мёртвой зоны холд успевал пере-защёлкиваться, и 3000 Н·м на колесо дрались со стартом
+в гору). Ветка зацепления защищена тем же гейтом (`!bThrottleTowardGear`): откат назад ~1 км/ч
+(колёса < 10 RPM) под нажатым газом холд больше не поднимает. Газ ПРОТИВ передачи холд не снимает —
+на уклоне машина стоит до завершения смены направления R<->D. В `AVehiclePawn::PublishControlCommands`
+reverse-as-brake получил гейт по включённой передаче (снапшот `Powertrain->CurrentGear`): газ в
+сторону включённой передачи остаётся ТЯГОЙ даже против небольшого остаточного качения (откат в D
++ W = старт в гору, а не тормоз), газ против передачи — как раньше, рабочий тормоз до почти полной
+остановки.
 
 | UPROPERTY | Значение по умолчанию | Примечание |
 |---|---|---|
 | `EngineConfig` (`UVehicleEngineData`) | null → transient-фолбэк | Idle 800 / Max 6500 RPM, `TorqueCurve` (X=RPM, Y=Н·м), торможение двигателем 80 Н·м, RPMInterp 6, throttle interp 12 |
 | `TransmissionConfig` (`UVehicleTransmissionData`) | null → transient-фолбэк | GearRatios {3.8, 2.4, 1.6, 1.15, 0.9}, Reverse 3.2, bAutoGearbox true, ShiftUp 3200 / ShiftDown 1800 (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LOW ×2.7, КПД 0.85 |
+| `LaunchTargetRPMMin` / `LaunchTargetRPMMax` | 1100 / 2600 RPM | Цель оборотов при трогании: `Lerp(Min, Max, Throttle)` (Vehicle\|Powertrain\|Launch) |
+| `LaunchRevInterpSpeed` | 4 | Скорость раскрутки `CurrentRPM` к цели трогания, 1/с |
+| `ClutchCouplingStartRPM` / `ClutchCouplingSpanRPM` | 850 / 1400 RPM | Рампа сцепления: `Clamp((RPM − 850) / 1400, 0.25, 1)` |
+| `ClutchCouplingMin` | 0.25 | Пол сцепления в глубоком стопе (минимальная доля передаваемого момента) |
+| `TorqueConverterStallMult` | 1.6 | Множитель момента гидротрансформатора в стопе → ×1.0 при блокировке |
+| `bClutchSlipping` / `ClutchCoupling` (state) | false / 0 | Активный режим трогания / текущее сцепление 0..1 (Transient, BlueprintReadOnly) |
 
 ### 3.3 `UVehicleAxleComponent`
 
@@ -227,8 +257,12 @@ RPM выводится из средней угловой скорости ве�
 `Denominator = 1 + (c·dt + k·dt²) / (m·100)` (при dt = 1/60 с и дефолтном тюнинге ≈ 1.0002 —
 страховка от агрессивных пружин/демпферов),
 продольная сила (drive − brake − rolling resistance) с клампом по кругу трения
-`SurfaceFriction × NormalLoad` (friction из `UPhysicalMaterial` под пятном контакта).
-Рабочий тормоз проходит мини-ABS: кламп до `BrakeABSGripUsage × μ × Load × R`, пока колесо
+`SurfaceFriction × LongitudinalGripScale × NormalLoad` (friction из `UPhysicalMaterial` под
+пятном контакта, множители сцепления — тюнинг `UVehicleWheelData`; продольная и боковая оси
+шин имеют НЕЗАВИСИМЫЕ шкалы `LongitudinalGripScale` / `LateralGripScale`, обе клампятся
+0.1–3.0 в ассете).
+Рабочий тормоз проходит мини-ABS: кламп до
+`BrakeABSGripUsage × μ × LongitudinalGripScale × Load × R`, пока колесо
 катится по земле — пятно контакта не насыщается, колёса крутятся точно с землёй до полной
 остановки; ручник и auto-hold идут отдельным каналом БЕЗ клампа (блокировка по дизайну).
 Интеграция ω (WheelInertia) с двумя режимами контакта:
@@ -258,7 +292,7 @@ RPM выводится из средней угловой скорости ве�
   щётки протектора `F = −k_stick·x − c_stick·v_lateral` (дефолты 300 Н/см и 40 Н/(см/с) — мягкие:
   ω·dt ≈ 0.15 при dt = 1/60 с, те же dt-клампы и неявный знаменатель, что у пружины подвески —
   якорь не вибрирует на стоячей машине);
-- **Честный срыв по грунту**: потолок удержания `μ·NormalLoad` (μ = `Friction` из PhysicalMaterial
+- **Честный срыв по грунту**: потолок удержания `μ·LateralGripScale·NormalLoad` (μ = `Friction` из PhysicalMaterial
   под пятном). Если спрос упёрся в потолок (лёд, слишком крутой косогор), якорь подтягивается за
   колесом на величину превышения (излишек силы → см по жёсткости, клампится текущим смещением —
   якорь не перескакивает через контакт): сцепление деградирует до кинетического потолка, машина
@@ -320,6 +354,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | `SweepRadiusCm` | 62 | `CapsuleHalfHeightCm` | 62 |
 | `WheelRadiusCm` | 62 | `WheelInertia` | 1.5 кг·м² |
 | `RollingResistanceCoeff` | 0.015 | `RollingResistanceCurve` | null (константа 1) |
+| `LongitudinalGripScale` (тяга/тормоз + ABS-кап) | 1.0 (кламп 0.1–3.0) | `LateralGripScale` (боковое + срыв якоря) | 1.0 (кламп 0.1–3.0) |
 | `LateralGripSpeedCmPerS` | 100 | `bServiceBrakeABS` | true (ABS 0.9·μ) |
 | `LateralStickSpeedCmPerS` (порог покоя) | 60 | `StickStiffnessNPerCm` | 300 Н/см |
 | `StickDampingNPerCmPerS` | 40 Н/(см/с) | срыв: потолок `μ·Load`, якорь ползёт за колесом | — |
@@ -338,7 +373,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (cpp-ctor) | `GearRatios = {3.8, 2.4, 1.6, 1.15, 0.9}` |
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 3200 / ShiftDown 1800 RPM (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
-| **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, боковой grip 100 см/с, stick-якорь покоя: порог 60 см/с, 300 Н/см / 40 Н/(см/с), дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
+| **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, LongitudinalGripScale 1.0 / LateralGripScale 1.0, боковой grip 100 см/с, stick-якорь покоя: порог 60 см/с, 300 Н/см / 40 Н/(см/с), дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.
@@ -380,16 +415,22 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
     `[ROVER] gearbox: ...` в Output Log.
 12. **Сползание боком на косогоре**: стоящая поперёк уклона машина держится stick-якорем покоя
     (порог `LateralStickSpeedCmPerS` = 60 см/с, жёсткость 300 Н/см, демпфер 40 Н/(см/с)).
-    На льду / крутяке потолок `μ·Load` честно срывается — якорь ползёт за колесом, телеметрия
+    На льду / крутяке потолок `μ·LateralGripScale·Load` честно срывается — якорь ползёт за колесом, телеметрия
     колеса покажет `+anchor X.Xcm` и режим SLIDE при срыве. `StickStiffnessNPerCm = 0`
     отключает статику (останется чистая вязкость — ползучесть вернётся).
+13. **Старт в крутой подъём**: газ в пол на R/1 при медленных колёсах включает режим трогания —
+    мотор раскручивается к цели `Lerp(1100, 2600, Throttle)` RPM (телеметрия `LAUNCH x1.xx`),
+    гидротрансформатор добавляет до ×1.6 момента. Auto brake hold снимается сырым газом в сторону
+    включённой передачи с первого тика (откат ~1 км/ч старту не мешает: reverse-as-brake пропускает
+    газ в сторону включённой передачи как ТЯГУ, а не тормоз; холд под газом не пере-защёлкивается).
 
 ---
 
 ## 6. Отладка / телеметрия
 
 Один флаг на всю машину — `bShowDebugTelemetry` (или F3 в рантайме):
-- Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff / AxleLock над кузовом;
+- Pawn: строка Speed / Wheels grounded / RPM / Gear / Range / CenterDiff / AxleLock над кузовом
+  (в режиме трогания под нагрузкой добавляется `LAUNCH x?.??` — множитель гидротрансформатора);
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
   compression % / load N / omega / slip рад/с / stick|SLIDE; при активном stick-якоре покоя —

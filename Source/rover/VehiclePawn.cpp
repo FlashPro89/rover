@@ -37,6 +37,10 @@ constexpr float GamepadLookDegPerS = 120.f;
 // COM markers and telemetry stay visible through the chassis and terrain.
 constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 
+// Throttle deadzone for the reverse-as-brake gear-direction gate (matches the powertrain's
+// launch slip / auto-hold deadzone): a smaller throttle press counts as a neutral touch.
+constexpr float ThrottleGearGateThreshold = 0.05f;
+
 // The ENTIRE vehicle simulation runs inside AVehiclePawn::AsyncPhysicsTickActor with the FIXED
 // async step from Project Settings (Tick Physics Async = true, Async Fixed Time Step Size =
 // 0.016667 s): DeltaTime is identical on every tick, so the explicit spring / damper math always
@@ -435,8 +439,23 @@ void AVehiclePawn::PublishControlCommands()
 		const float ForwardSpeedCmS =
 			FVector::DotProduct(Chassis->GetPhysicsLinearVelocity(), Chassis->GetForwardVector());
 		const float StopSpeedCmS = ReverseEngageSpeedKmh / 0.036f; // km/h -> cm/s
-		const bool bRequestingReverse = ThrottleCommand < 0.f && ForwardSpeedCmS > StopSpeedCmS;
-		const bool bRequestingForward = ThrottleCommand > 0.f && ForwardSpeedCmS < -StopSpeedCmS;
+
+		// Gear-direction gate: a throttle press matching the ENGAGED gear (gas in D forward /
+		// gas in R backward) is a DRIVE request even against a small residual roll - a rover
+		// that just rolled back ~1 km/h on a slope must launch on gas, not brake. Only a press
+		// AGAINST the engaged gear routes through the service brake until the rover is slow
+		// enough for the R <-> D direction shift. EngagedGear is a single-int cross-thread
+		// snapshot from the powertrain (the same "atomic-enough" contract as the bLowRange /
+		// bCenterDiffLocked toggles).
+		const int32 EngagedGear = Powertrain ? Powertrain->CurrentGear : 1;
+		const bool bGearIsReverse = (EngagedGear == 0);
+		const bool bThrottleTowardGear = bGearIsReverse ? (ThrottleCommand < -ThrottleGearGateThreshold)
+														: (ThrottleCommand > ThrottleGearGateThreshold);
+
+		const bool bRequestingReverse =
+			!bThrottleTowardGear && ThrottleCommand < 0.f && ForwardSpeedCmS > StopSpeedCmS;
+		const bool bRequestingForward =
+			!bThrottleTowardGear && ThrottleCommand > 0.f && ForwardSpeedCmS < -StopSpeedCmS;
 		if (bRequestingReverse || bRequestingForward)
 		{
 			BrakeCommand = FMath::Max(BrakeCommand, FMath::Abs(ThrottleCommand));

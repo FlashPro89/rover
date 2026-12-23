@@ -22,16 +22,10 @@ constexpr float NewtonsToNative = 100.0f;
 constexpr float NewtonMetersPerCmToNewtons = 100.0f;
 // Force[N] -> torque[N*m] at a radius in cm: T = F * R / 100.
 constexpr float NewtonsPerCmToNewtonMeters = 0.01f;
-// SLIDE regime (saturated friction circle): loose kinetic-friction coupling binding the spin to
-// the rolling speed; the surplus (wheelspin in mud, handbrake lock-up) survives as slip.
+// SLIDE regime (saturated friction circle or rim slip beyond the stick band): loose
+// kinetic-friction coupling binding the spin to the rolling speed; the surplus (wheelspin in
+// mud, handbrake lock-up) survives as slip.
 constexpr float RollingCouplingRate = 12.0f;
-// STICK regime (unsaturated friction circle): residual slip below this threshold snaps the spin
-// exactly onto the rolling speed, so braking to a stop stays visually synchronized with the
-// ground travel (rad/s; ~1.2 m/s of surface speed at a 40 cm rolling radius).
-constexpr float StickSlipSnapRadPerS = 3.0f;
-// STICK regime recovery rate (1/s) from a LARGE slip (landing, spin-down): converges within a
-// frame or two; small slips never build up because of the snap threshold above.
-constexpr float StickCouplingRate = 40.0f;
 // Deadzone (cm/s) that smooths the brake direction sign around a standstill.
 constexpr float BrakeSpeedDeadzoneCmPerS = 30.0f;
 // Wheel RPM -> rad/s (2*PI/60): the airborne free-spin ceiling is tuned in RPM.
@@ -589,11 +583,14 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		float EffectiveServiceBrakeNm = BrakeTorqueNm;
 		if (Cfg.bServiceBrakeABS)
 		{
-			// Friction torque capacity, N*m: T = mu * Load * R / 100, where mu is the POD
-			// CurrentSurfaceFriction from the contact-patch UPhysicalMaterial: on ice (0.05)
-			// the ABS lets the brake saturate the patch much sooner, on rock (1.15) much later.
+			// Friction torque capacity, N*m: T = mu * LongitudinalGripScale * Load * R / 100,
+			// where mu is the POD CurrentSurfaceFriction from the contact-patch
+			// UPhysicalMaterial and LongitudinalGripScale is the UVehicleWheelData tire
+			// multiplier: on ice (0.05) the ABS lets the brake saturate the patch much sooner,
+			// on rock (1.15) much later.
 			const float GripTorqueCapacityNm =
-				CurrentSurfaceFriction * NormalLoadN * WheelRadiusCm * NewtonsPerCmToNewtonMeters;
+				CurrentSurfaceFriction * Cfg.LongitudinalGripScale * NormalLoadN * WheelRadiusCm *
+				NewtonsPerCmToNewtonMeters;
 			const float AbsModulationCapNm = Cfg.BrakeABSGripUsage * GripTorqueCapacityNm;
 			// Full-brake lock demand: the RAW pedal torque at or above the ABS modulation
 			// capacity means the driver asks for more braking than the patch can take without
@@ -620,12 +617,39 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		// of the circle is the POD CurrentSurfaceFriction extracted from the contact-patch
 		// UPhysicalMaterial during UpdateSuspensionSweep (no UObject reads inside this physics
 		// tick): ice (Friction 0.05) starves every budget below - the wheels spin up and the
-		// rover slides sideways - while rock (1.15) raises the whole circle. Without the lateral
-		// term nothing resists sideways slip and the rover drifts like on ice: braking only
-		// fights the forward component of the velocity.
-		const float LongitudinalGripN = FMath::Max(CurrentSurfaceFriction * NormalLoadN, 0.f);
-		const float LateralGripN = LongitudinalGripN; // one mu: both tire axes share the budget
+		// rover slides sideways - while rock (1.15) raises the whole circle. The per-axis
+		// UVehicleWheelData tire scales split the mu into independent budgets:
+		// LongitudinalGripScale multiplies the drive / brake force ceiling, LateralGripScale -
+		// the side force (lateral saturation below AND the static stick-anchor breakaway).
+		// Without the lateral term nothing resists sideways slip and the rover drifts like on
+		// ice: braking only fights the forward component of the velocity.
+		const float LongitudinalGripN =
+			FMath::Max(CurrentSurfaceFriction * Cfg.LongitudinalGripScale * NormalLoadN, 0.f);
+		const float LateralGripN =
+			FMath::Max(CurrentSurfaceFriction * Cfg.LateralGripScale * NormalLoadN, 0.f);
 		const float TractionLimitN = FMath::Max(LongitudinalGripN, LateralGripN);
+
+		// ---------------------------------------------------------------
+		// Longitudinal slip gate: a wheel whose rim speed measurably differs from the ground
+		// speed is NOT sticking to the surface, no matter how small its torque demand is
+		// (a locked-diff axle dragging a loaded wheel at chassis standstill, the substep right
+		// after a handbrake release). Static friction cannot exist across a large slip, so
+		// beyond UVehicleWheelData::StickSlipThresholdCmPerS the patch is declared SLIDING
+		// and the kinetic friction force below fights the slip directly.
+		// ---------------------------------------------------------------
+		const float LongitudinalSlipCmS = WheelAngularVelocity * WheelRadiusCm - SpeedAlongRollCmS;
+		const float StickSlipThresholdCmPerS = FMath::Max(Cfg.StickSlipThresholdCmPerS, 1.f);
+		const bool bStickSlipExceeded = FMath::Abs(LongitudinalSlipCmS) > StickSlipThresholdCmPerS;
+		// Kinetic sliding friction, direction opposing the slip: linear inside the stick band,
+		// saturating at the full mu * LongitudinalGripScale * NormalLoadN budget beyond it. The
+		// linear ramp keeps the force continuous at the stick / slide boundary (no bang-bang
+		// chatter at the fixed 60 Hz step) and doubles as the longitudinal tread brush spring
+		// that converges the wheel spin onto the rolling speed through the contact patch. This
+		// REPLACES the old STICK snap that overwrote the physical WheelAngularVelocity - and
+		// with it the visual spin angle - with SpeedAlongRollCmS / WheelRadiusCm even while the
+		// tire was measurably sliding over the ground.
+		RequestedForceN +=
+			FMath::Clamp(LongitudinalSlipCmS / StickSlipThresholdCmPerS, -1.f, 1.f) * LongitudinalGripN;
 
 		// ---------------------------------------------------------------
 		// Lateral stick anchor (static tread grip, brush model): a viscous lateral damper alone
@@ -684,11 +708,12 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 						   StickDenominator;
 
 			// Coulomb breakaway: the tread can never pull harder than the surface grip allows.
-			// MaxLateralGripN = mu * NormalLoadN where mu = CurrentSurfaceFriction (the POD
-			// taken from UPhysicalMaterial::Friction under the contact patch by
-			// CachePhysicalMaterial during this tick's sweep): ice breaks the static anchor
-			// almost immediately, rock holds it far past the slope it used to. The friction
-			// circle below still shares this budget with the longitudinal demand.
+			// MaxLateralGripN = mu * LateralGripScale * NormalLoadN, where mu =
+			// CurrentSurfaceFriction (the POD taken from UPhysicalMaterial::Friction under the
+			// contact patch by CachePhysicalMaterial during this tick's sweep) and
+			// LateralGripScale is the UVehicleWheelData tire multiplier: ice breaks the static
+			// anchor almost immediately, rock holds it far past the slope it used to. The
+			// friction circle below still shares this budget with the longitudinal demand.
 			const float MaxLateralGripN = LateralGripN;
 			const float OverForceN = FMath::Max(FMath::Abs(StickDemandN) - MaxLateralGripN, 0.f);
 			if (OverForceN > KINDA_SMALL_NUMBER)
@@ -715,8 +740,11 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		}
 
 		// Contact regime of this substep for the spin integration below: the patch SLIDES when
-		// the longitudinal demand (or the combined demand) exceeds the friction circle.
-		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN;
+		// the longitudinal demand (or the combined demand) exceeds the friction circle, or
+		// when the rim-vs-ground slip itself broke the stick band (kinetic friction regime
+		// above) - a wheel cannot report stick while its tread measurably slides over the
+		// surface.
+		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN || bStickSlipExceeded;
 		AppliedForceN = FMath::Clamp(RequestedForceN, -LongitudinalGripN, LongitudinalGripN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
 		// Viscous lateral tire model blended with the stick brush: at a standstill the anchor
@@ -788,46 +816,36 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 		(HandbrakeTorqueNm > KINDA_SMALL_NUMBER || bFullBrakeLockDemand || bBrakeReachedZero);
 
 	// ---------------------------------------------------------------
-	// Contact-patch coupling: LOCKED vs STICK vs SLIDE.
+	// Contact-patch coupling: LOCKED vs free spin. There is deliberately NO STICK branch here
+	// anymore: the physical wheel spin is NEVER overwritten with the chassis travel speed
+	// (SpeedAlongRollCmS / WheelRadiusCm). The kinetic slip friction applied at the patch above
+	// converges the spin onto the rolling speed on its own, and the visual spin angle at the
+	// bottom of this function always integrates the true omega - so a wheel that measurably
+	// slips spins visually too, locked-diff axles included (both wheels of one axle keep
+	// spinning at the same rate instead of one frozen "sticking" sibling).
 	// ---------------------------------------------------------------
 	if (bBrakeLocksWheel)
 	{
 		// Locked brakes win the tug-of-war with the contact patch: pin the spin at zero and
-		// SKIP the rolling-speed couplings below. Without this gate the STICK snap / SLIDE
-		// FInterpTo re-spun a braked wheel back onto the chassis rolling speed every substep,
-		// so a handbrake / full-brake slide on ice kept the tire mesh creeping around instead
-		// of standing locked. A locked wheel slides on its contact patch (honest lock-up) and
+		// SKIP the rolling-speed coupling below. Without this gate the SLIDE FInterpTo
+		// re-spun a braked wheel back onto the chassis rolling speed every substep, so a
+		// handbrake / full-brake slide on ice kept the tire mesh creeping around instead of
+		// standing locked. A locked wheel slides on its contact patch (honest lock-up) and
 		// VisualSpinAngleDeg - integrated from WheelAngularVelocity at the bottom of this
 		// function - freezes with it while the chassis keeps sliding (locked-wheel skid).
 		WheelAngularVelocity = 0.f;
 	}
-	else if (bIsGrounded && !bContactSliding)
+	else if (bIsGrounded && bContactSliding)
 	{
-		// STICK (demand inside the friction circle): static friction holds the patch, so the
-		// spin MUST equal the rolling speed. Snap exactly when the residual slip is small
-		// (normal rolling and braking to a stop stay lag-free and the tire mesh matches the
-		// ground travel), otherwise converge fast after a large transient (landing, spin-down).
-		const float SlipOmega = WheelAngularVelocity - RollingOmega;
-		if (FMath::Abs(SlipOmega) <= StickSlipSnapRadPerS)
-		{
-			WheelAngularVelocity = RollingOmega;
-		}
-		else
-		{
-			WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, StickCouplingRate);
-		}
-	}
-	else if (bIsGrounded)
-	{
-		// SLIDE (saturated circle, e.g. mud wheelspin, handbrake lock-up): kinetic friction
-		// binds the spin to the rolling speed only loosely; the surplus slip survives because
-		// the coupling is finite.
+		// SLIDE (saturated friction circle or rim slip beyond the stick band): kinetic
+		// friction binds the spin to the rolling speed only loosely; the surplus slip
+		// survives because the coupling is finite.
 		WheelAngularVelocity = FMath::FInterpTo(WheelAngularVelocity, RollingOmega, SafeDt, RollingCouplingRate);
 	}
 
 	// Standstill spin killer: with zero throttle demand and a near-zero surface speed the spin
-	// decays exponentially to rest instead of chasing the contact-velocity noise through the
-	// STICK snap - the wheels stop sawing the ground / vibrating the mesh on a standing rover.
+	// decays exponentially to rest instead of sawing against the contact-velocity noise of a
+	// standing rover (the noise would keep stirring the slip-friction brush around zero).
 	// ONLY a grounded, LOADED wheel with the throttle RELEASED qualifies (abs(Throttle) < 0.01):
 	// airborne / unloaded wheels carry no surface speed (SpeedAlongRollCmS stays 0), so without
 	// the contact gate the decay fired in mid-air and froze a hanging wheel while W was held.
@@ -862,10 +880,12 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	LastRollingOmegaRadPerS = bIsGrounded ? RollingOmega : 0.f;
 
 	// Visual spin angle integrates on the PHYSICS thread (substep-accurate), ALWAYS from the
-	// physical wheel angular velocity - never from the chassis travel speed: while the contact
-	// sticks the accumulated angle equals the exact ground travel, and while the handbrake /
-	// full brake locks the wheel (WheelAngularVelocity pinned to 0 above) the tire mesh
-	// honestly freezes and slides locked with the chassis. UpdateVisualTransform only reads it.
+	// physical wheel angular velocity and from NOTHING else - there is no stick branch that
+	// substitutes the chassis travel speed (SpeedAlongRollCmS / WheelRadiusCm) for the spin.
+	// While the contact honestly sticks, the slip-friction brush keeps omega on the rolling
+	// speed so the angle still tracks the ground travel; while the wheel slips or the
+	// handbrake / full brake locks it (omega pinned to 0 above), the mesh honestly spins or
+	// freezes with the physics. UpdateVisualTransform only reads it.
 	VisualSpinAngleDeg =
 		FMath::Fmod(VisualSpinAngleDeg + FMath::RadiansToDegrees(WheelAngularVelocity * SafeDt), 360.f);
 }
@@ -919,8 +939,8 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	}
 
 	// Tire spin (about the wheel axle): VisualSpinAngleDeg integrates on the physics thread
-	// inside SimulateSuspension (substep-accurate, ground-locked while sticking), so the mesh
-	// rotation always matches the actual chassis movement. Steering yaw + camber below.
+	// inside SimulateSuspension (substep-accurate, always the physical wheel omega), so the
+	// mesh rotation always matches the actual wheel movement. Steering yaw + camber below.
 	// Camber must MIRROR between the axle sides (the same world-space tilt on both sides leans
 	// one wheel outwards and the other inwards): the mirrored (right) wheels are the tuned
 	// reference, so the plain (left) wheels get the inverted tilt angle.

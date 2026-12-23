@@ -206,6 +206,30 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "0.2"))
 	float RollingResistanceCoeff = 0.015f;
 
+	/** Longitudinal grip multiplier (traction AND braking, incl. the ABS friction-torque cap):
+	 *  scales the surface mu of the longitudinal force budget. 1 = stock grip from the physical
+	 *  material; < 1 = slippery drive wheels, > 1 = hooked up. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0.1", ClampMax = "3.0"))
+	float LongitudinalGripScale = 1.0f;
+
+	/** Longitudinal stick / slide slip threshold, cm/s: how far the rim speed
+	 *  (WheelAngularVelocity * WheelRadiusCm) may differ from the ground speed
+	 *  (SpeedAlongRollCmS) before the contact patch is declared SLIDING and the kinetic
+	 *  friction force kicks in against the slip direction (linear inside the band, saturated
+	 *  at the mu * load budget beyond it). A wheel beyond this threshold can never report or
+	 *  behave as sticking - it slides honestly and its tire mesh spins with the true omega. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "1", UIMin = "10", UIMax = "100", Units = "cm/s"))
+	float StickSlipThresholdCmPerS = 20.f;
+
+	/** Lateral grip multiplier (side force AND the static stick-anchor breakaway ceiling):
+	 *  scales the surface mu of the lateral force budget. 1 = stock grip from the physical
+	 *  material; < 1 = drifty sideways, > 1 = on rails. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",
+			  meta = (ClampMin = "0.1", ClampMax = "3.0"))
+	float LateralGripScale = 1.0f;
+
 	/** Lateral slip speed (cm/s) at which the lateral tire force saturates at the traction limit.
 	 *  Lower = grippier / more aggressive lateral damping; higher = slidey. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Wheel|Tire",

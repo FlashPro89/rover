@@ -29,10 +29,11 @@ namespace Chaos
  *    micro-explosions on curbs, logs and rocks.
  *  - Hooke spring + damper with bump/rebound limits, accumulated straight into the solver body
  *    (Chaos::FRigidBodyHandle_Internal AddForce / AddTorque from the native async physics tick).
- *  - Two-regime tire spin model: STICK (longitudinal demand inside the friction circle) locks
- *    the spin onto the rolling speed, so the tire mesh always matches the ground travel;
- *    SLIDE (saturated circle: mud wheelspin, handbrake lock-up) keeps the surplus slip through
- *    a gentle viscous coupling.
+ *  - Slip-friction tire spin model: longitudinal rim-vs-ground slip beyond
+ *    UVehicleWheelData::StickSlipThresholdCmPerS declares the contact patch SLIDING and applies
+ *    kinetic friction (linear inside the stick band, saturated at mu * load beyond it); the
+ *    physical WheelAngularVelocity is never overwritten with the chassis travel speed, so the
+ *    visual spin angle always matches the true wheel spin (locked brakes freeze it honestly).
  *  - Simple ABS: the service brake is capped at a fraction of the available grip while rolling;
  *    handbrake / auto-hold bypass the cap (they lock the wheel by design).
  *  - Lateral stick anchor (brush model): while grounded, loaded and nearly at rest a virtual
@@ -343,10 +344,11 @@ private:
 
 	// Integrated visual spin angle, degrees. Integrated on the PHYSICS thread inside
 	// SimulateSuspension (substep-accurate), ALWAYS from the physical WheelAngularVelocity -
-	// never from the chassis travel speed: while the contact sticks the accumulated angle
-	// equals the exact ground travel, and while the handbrake / full brake locks the wheel
-	// (spin pinned to zero) the tire mesh honestly freezes and slides locked instead of
-	// creeping with the rolling-speed coupling. UpdateVisualTransform only reads it.
+	// never from the chassis travel speed and never from a stick-regime substitution: while
+	// the contact honestly sticks, the slip-friction brush keeps the spin on the rolling
+	// speed; while the wheel slips, the mesh spins with the surplus slip; and while the
+	// handbrake / full brake locks the wheel (spin pinned to zero) the tire mesh honestly
+	// freezes and slides locked. UpdateVisualTransform only reads it.
 	float VisualSpinAngleDeg = 0.f;
 
 	// Rolling speed reference of the last grounded substep, rad/s (0 when airborne): the
