@@ -93,8 +93,11 @@ TG_PostUpdateWork (game thread, конец кадра - после всех ти
    AVehiclePawn::Tick -> ввод/камера + DrawPawnTelemetry (якоря - интерполированный трансформ
    Chassis: TransformPosition(LocalOffset))
    Wheel::TickComponent -> UpdateVisualTransform: TireMesh на дуге мнимого рычага
-   (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Spin(Y) x Camber(X)
-   [x Mirror(Z, 180°) на правой стороне]; угол Spin уже проинтегрирован в физическом тике
+   (дуга ≤ SwingArmArcMaxForwardCm, ArmLayout), кватернион Steer(Yaw) x Camber(X) x Spin(Y)
+   [x Mirror(Z, 180°) на правой стороне]; Spin - ВНУТРЕННИЙ множитель (меш крутится вокруг
+   собственной оси; спин между Steer и Camber вращал наклонённую камбером ось вокруг
+   родительской Y = биение с амплитудой ∝ camber ∝ сжатия подвески); угол Spin уже
+   проинтегрирован в физическом тике
    (tick только читает); здесь же DrawDebugTelemetry колеса (DrawDebug - только game thread):
    контакт/текст = TireMesh->GetComponentLocation() минус WheelRadiusCm по up шасси
    (Wheel->GetVisualContactPointWorld()), НЕ сырой CachedImpactPoint (60 Гц кэш = прыжки)
@@ -272,7 +275,7 @@ RPM выводится из средней угловой скорости ве�
 + camber при сжатии;
 угол спина интегрируется В ФИЗИЧЕСКОМ ТИКЕ (physics thread), тик только читает;
 правая сторона получает разворот меша на 180° вокруг вертикали (`bMirrorRightTireMesh` на оси;
-зеркальный кватернион — **внутренний** множитель после Steer x Spin x Camber, так что
+зеркальный кватернион — **внутренний** множитель после Steer x Camber x Spin, так что
 направление вращения и крен остаются идентичными левой стороне).
 
 Защита от «взрыва» физики при async-тике (пауза/Alt+Tab/низкий FPS более НЕ растягивают шаг

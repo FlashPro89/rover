@@ -938,8 +938,17 @@ void UVehicleWheelComponent::UpdateVisualTransform(float /*DeltaTime*/)
 	// itself is mirrored above via CamberSideSign).
 	const FQuat MirrorQuat = bTireMeshMirrored ? FQuat(FVector::ZAxisVector, PI) : FQuat::Identity;
 
+	// Composition order (UE applies the RIGHTMOST factor to the mesh first):
+	// Steer * Camber * Spin * Mirror. The spin MUST stay the innermost mesh-local rotation
+	// (about the tire's own Y axle), with steer / camber tilting the whole spinning wheel
+	// afterwards. The previous Steer * Spin * Camber order applied the spin AFTER the camber
+	// tilt, i.e. about the PARENT Y axis instead of the cambered axle: the axle traced a cone of
+	// half-angle = camber (Spin(s)*Camber(c)*Y = (sin c*sin s, cos c, sin c*cos s)), so the wheel
+	// plane nutated once per revolution - a runout whose amplitude scaled with suspension
+	// compression, because CamberDeg = CamberAtFullTravelDeg * Compression01. With the spin
+	// innermost the axle stays fixed under rotation and the mesh only spins about it.
 	TireMesh->SetRelativeLocation(FVector(ArcOffsetX, ArcOffsetY, -SuspensionLengthCm));
-	TireMesh->SetRelativeRotation(SteerQuat * SpinQuat * CamberQuat * MirrorQuat);
+	TireMesh->SetRelativeRotation(SteerQuat * CamberQuat * SpinQuat * MirrorQuat);
 
 	// Debug telemetry moved here from the sweep: DrawDebug* is render-thread work, so it must
 	// run on the game thread (TG_PostUpdateWork tick), never inside the async physics tick.
