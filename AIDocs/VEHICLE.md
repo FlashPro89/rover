@@ -16,7 +16,9 @@
 | `VehiclePowertrainComponent.h/.cpp` | `UVehiclePowertrainComponent` — двигатель, КПП, раздатка, межосевой дифференциал (game thread) |
 | `VehicleAxleComponent.h/.cpp` | `UVehicleAxleComponent` — ось: пара колёс, Ackermann, связь подвески, межколёсный дифференциал |
 | `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, боковой stick-якорь покоя, визуал |
-| `VehicleConfigData.h/.cpp` | `UVehicleEngineData`, `UVehicleTransmissionData`, `UVehicleWheelData` — DataAsset-конфиги |
+| `VehicleWaterBody.h/.cpp` | `AVehicleWaterBody` — водная зона: бокс-объём (QueryOnly, транспорт физически не блокирует), опциональный меш зеркала, плотность, локальный вектор течения; GT-снапшот трансформа под мьютексом → физический поток читает только его (`SampleWaterAt`) |
+| `VehicleBuoyancyComponent.h/.cpp` | `UVehicleBuoyancyComponent` — плавучесть кузова-лодки: понтоны (Архимед по нормали зеркала), drag против течения, угловой drag, гребной эффект колёс (physics thread) |
+| `VehicleConfigData.h/.cpp` | `UVehicleEngineData`, `UVehicleTransmissionData`, `UVehicleWheelData`, `UVehicleBuoyancyData` (PrimaryDataAsset) — DataAsset-конфиги |
 | `VehicleTypes.h` | `EWheelSweepShape` (Sphere/Capsule), `FVehicleWheelTelemetry` |
 
 ---
@@ -88,6 +90,21 @@ AVehiclePawn::AsyncPhysicsTickActor(dt = 0.016667 FIXED, physics thread) - ЕД�
          пара +F/-F через AddForce/AddTorque (Up из R() текущей позы)
       d. Axle->CoupleWheelSpeeds - при bAxleDiffLocked оба omega ЖЁСТКО = среднему ((L+R)*0.5,
           момент оси и так делится 50/50) - диагональное вывешивание тянет загруженными колёсами
+   5) Powertrain->ApplyCenterDiffLockCoupling - жёсткая межосевая синхронизация под K (см. п. 3.2)
+   6) Buoyancy->SimulateBuoyancy(dt, ChassisPTBody, WorldWaterBodies, Axles) - ПОСЛЕ осей и
+      center-diff (видит свежие кэши свипов и финальные omega): для каждого понтона из
+      UVehicleBuoyancyData.PontoonLocalOffsets - опрос всех AVehicleWaterBody (побеждает зона
+      с МАКСИМАЛЬНОЙ глубиной = бесшовный стык каскадных секций), Архимед rho*g*V*s01 вдоль
+      нормали зеркала в точку понтона (AddForce+AddTorque), линейный drag против течения
+      (RelVel = PointVel - FlowVel - течение честно сносит вбок и вниз по руслу); ВСЕ drag-члены
+      (линейный, вертикальный flat-bottom, угловой) интегрируются НЕЯВНО F = -c·v/(1 + c·dt/m) -
+      демпфер не может обратить скорость/спин за шаг: первое касание воды с разгона тормозит,
+      но не отбрасывает назад; каждое вращающееся колесо с погружённой нижней кромкой - гребная
+      тяга вдоль ПРОЕКЦИИ WheelForward на плоскость зеркала (scale * swept_mass * slip_м/с,
+      slip = (omega*R - Dot(RelWaterVel, PaddleDir))/100, кламп ±MaxPaddleForcePerWheelN на
+      колесо) - гребля толкает корпус по воде, не подбрасывая вверх. Всё - чистый Physics-Thread
+      API + снапшоты зон (GT-тик самой зоны обновляет снапшот - движущиеся/повёрнутые секции
+      работают)
    v
 TG_PostUpdateWork (game thread, конец кадра - после всех тиков и интерполяции визуала)
    AVehiclePawn::Tick -> ввод/камера + DrawPawnTelemetry (якоря - интерполированный трансформ
@@ -108,7 +125,7 @@ TG_PostUpdateWork (game thread, конец кадра - после всех ти
 | Этап | Поток | Что делает |
 |---|---|---|
 | Ввод, сглаживание руля, reverse-as-brake, камеры | Game thread (`Tick`) | Снимок команд под `FCriticalSection` |
-| Рулевая раздача, RPM/КПП, свипы, силы подвески/шин, интеграция ω | Physics thread (`AsyncPhysicsTickActor`, фиксированные 60 Гц) | Чистый Physics-Thread API: `FSingleParticlePhysicsProxy::GetPhysicsThreadAPI()` -> `Chaos::FRigidBodyHandle_Internal` (`X/R/V/W/M`, `AddForce/AddTorque` в кг·см/с²), свип `FPhysicsInterface::GeomSweepSingle`; БЕЗ `FPhysicsCommand::ExecuteRead/Write` |
+| Рулевая раздача, RPM/КПП, свипы, силы подвески/шин, интеграция ω, плавучесть/гребные колёса | Physics thread (`AsyncPhysicsTickActor`, фиксированные 60 Гц) | Чистый Physics-Thread API: `FSingleParticlePhysicsProxy::GetPhysicsThreadAPI()` -> `Chaos::FRigidBodyHandle_Internal` (`X/R/V/W/M`, `AddForce/AddTorque` в кг·см/с²), свип `FPhysicsInterface::GeomSweepSingle`; БЕЗ `FPhysicsCommand::ExecuteRead/Write` |
 | Визуал колеса + ВСЯ DrawDebug-телеметрия | Game thread (`TickComponent` + `Tick` пешки - TG_PostUpdateWork, конец кадра) | Только трансформ `TireMesh` и DrawDebug*; якоря - интерполированные визуальные трансформы (`Chassis->GetComponentTransform()`, мир `TireMesh`), НЕ physics-thread кэши |
 
 Правила physics thread: никаких UObject-геттеров GT (`GetBodyInstance`, `GetOwner()` и т.п. —
@@ -139,7 +156,8 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 `Powertrain->Initialize + PrimeConfigs` (прогрев конфигов на GT), кэш `FPhysicsActorHandle`
 шасси + реальной массы и раздача контекста осям/колёсам (`SetChassisPhysicsContext`).
 `AsyncPhysicsTickActor` (physics thread): снимок команд под `FCriticalSection` → рулевая
-раздача → powertrain → тормоза → `SimulateAxle` всех осей (см. п. 2).
+раздача → powertrain → тормоза → `SimulateAxle` всех осей (см. п. 2) → center-diff sync →
+`Buoyancy->SimulateBuoyancy` (плавучесть/течение/гребные колёса, п. 3.6).
 Плюс: сглаживание руля и reverse-as-brake на GT, две камеры (Chase / Wheel close-up, клавиша C),
 `AutoPossessPlayer = Player0`, runtime-фолбэк инпута без ассетов.
 
@@ -149,6 +167,7 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 | `ChassisMassKg` | 3000 | Масса (SetMassOverride — масса меша игнорируется) |
 | `CenterOfMassOffset` | (0, 0, −15) см | Ниже для высоких кузовов |
 | Оси `UVehicleAxleComponent` ×N | — | Добавить компоненты на позиции осей; порядок и база считаются сами |
+| `Buoyancy` (компонент) | создан в C++ | Вода: понтоны/течение/гребные колёса; тюнинг — ассет `UVehicleBuoyancyData` (п. 3.6), transient-дефолты из коробки |
 | `SteerSpeedDegPerS` / `SteerReturnSpeedDegPerS` | 120 / 180 | Отзывчивость руля, °/с |
 | `ServiceBrakeTorqueNm` / `HandbrakeTorqueNm` | 3000 / 5000 | На колесо, Н·м |
 | `WheelCameraAxleIndex` | 0 | Какая ось в close-up камере (следит за левым колесом) |
@@ -362,6 +381,84 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | знак дуги: «+» = шарнир вперёд/внутрь, «−» = назад/наружу | — | `CamberAtFullTravelDeg` | 8 |
 | `MaxFreeSpinWheelRPM` (в воздухе) | 1650 | 0 = без ограничения |
 
+### 3.5 `AVehicleWaterBody`
+
+Прямоугольная водная зона (секция реки, пятачок озера, столб водопада). Корень
+`WaterVolume` (UBoxComponent, **QueryOnly**, все каналы Ignore — физику транспорта не
+блокирует, контактов не создаёт), опциональный `WaterSurfaceMesh` (NoCollision, любой
+полупрозрачный меш зеркала). **Верхняя грань бокса = зеркало воды**: поворот/наклон актора
+наклоняет зеркало и несёт локальный вектор течения с собой (секция вдоль русла, уклон реки,
+`LocalFlowVelocityCmPerSec.Z < 0` — нисходящий поток водопада).
+
+GT-тик зоны (и `BeginPlay`, и редакторские хуки) кэширует POD-снапшот {трансформ,
+half-extent, плотность, течение} под `FCriticalSection`; физический поток вызывает
+`SampleWaterAt(...) const`, который читает ТОЛЬКО снапшот (никаких UObject-трансформов):
+2D-проверка X/Y попадания в границы, глубина = расстояние ниже верхней грани вдоль оси
+наклонённого бокса. Движущиеся/приаттаченные зоны просто работают — снапшот обновляется
+каждый GT-кадр.
+
+| UPROPERTY | Дефолт | Примечание |
+|---|---|---|
+| `WaterDensityKgPerM3` | 1000 | кг/м³ (морская ~1030) |
+| `LocalFlowVelocityCmPerSec` | (300, 0, 0) | Течение в ЛОКАЛЬНЫХ осях актора, см/с |
+| `bWaterEnabled` | true | Выключенная зона = сухо во всех точках |
+| Box extent `WaterVolume` | 2×(500, 500, 100) | Размерить под секцию русла |
+
+Список зон пешка собирает сама: `AVehiclePawn::RefreshWaterBodies` (GT: `BeginPlay` + 1 Гц в
+`Tick`) — заспавненные в рантайме `AVehicleWaterBody` подхватываются в течение секунды.
+
+### 3.6 `UVehicleBuoyancyComponent` + `UVehicleBuoyancyData`
+
+Компонент на пешке (создан в C++): герметичный кузов-лодка. `SimulateBuoyancy(dt, PTBody,
+WorldWaterBodies, Axles)` — physics thread, шаг 6 async-тика (после осей и center-diff —
+видит свежие кэши свипов и финальные omega колёс):
+
+1. **Понтоны**: для каждой точки `PontoonLocalOffsets` (по умолчанию 8: X = ±240/±80,
+   Y = ±110, Z = −35) — опрос всех зон, побеждает МАКСИМАЛЬНАЯ глубина (бесшовный стык
+   каскадных секций). `Submerged01 = DepthCm / (2·PontoonRadiusCm)` (кламп 0..1) → Архимед
+   `F = ρ·g·(V_total/N)·s01` вдоль нормали зеркала В ТОЧКУ ПОНТОНА (`AddForceAtPosition` =
+   `AddForce` + `AddTorque`, кг·см/с²). 5.2 м³ × 1000 кг/м³ ≈ 51 кН подъёма при полном
+   погружении против ~31 кН веса (3200 кг) — уверенная посадка на воду (равновесие ≈ 61%
+   погружения понтонов).
+2. **Линейный drag против течения** (НЕЯВНАЯ интеграция): `c = WaterLinearDrag ·
+   m_воды_понтона`, `v = PointVel − FlowVel` (см/с → м/с ×0.01 ровно один раз),
+   `F = −c·v / (1 + c·dt/m_кузова)` — течение сносит вездеход вбок и вниз по руслу; дрейфующая
+   лодка сходится к скорости воды. Знаменатель гарантирует: прирост скорости за шаг
+   `v·m/(m + c·dt)` не пересекает ноль — drag не может обратить скорость корпуса за один шаг
+   (первое касание воды с разгона тормозит, но не отбрасывает назад; явный dt-кламп не нужен).
+3. **Угловой drag** (НЕЯВНАЯ интеграция): `c = WaterAngularDrag · I_вовлечённой_воды` (оценка
+   инерции = масса воды × средний квадрат радиуса понтонов), `T = −c·ω / (1 + c·dt/I)` — не
+   обращает спин за шаг без явных клампов.
+4. **Гребной эффект колёс**: нижняя кромка шины ниже зеркала (`SampleWaterAt(центр − R·Z)`)
+   + `omega ≠ 0` → тяга вдоль `PaddleDir` — ПРОЕКЦИИ `WheelForwardWorld` на плоскость зеркала
+   (`WheelForward − Normal·Dot(WheelForward, Normal)`; рулевая ось из кэша свипа ЭТОГО же тика;
+   вырожденная проекция → колесо пропускается) — гребля толкает корпус ПО воде, не подбрасывая
+   вверх: `F = clamp(±MaxPaddleForcePerWheelN)(WheelPaddleThrustScale · s01_колеса ·
+   ρ·(π/6)·(2R)³ · slip_м/с)`, slip = `(omega·R − Dot(RelWaterVel, PaddleDir))/100` (см/с →
+   м/с ровно один раз). Вязкая (линейная по slip) модель с жёстким потолком 1200 Н/колесо
+   (8 колёс ≈ 9.6 кН — реальные 10–14 км/ч на воде у 3.2 т, а не торпеда); прикладывается В
+   ЦЕНТР КОЛЕСА (рычаг клюёт носом при газе). `WheelPaddleThrustScale` 0 = выключить греблю.
+   Центр/forward колеса — PT-геттеры `Wheel->GetWheelCenterWorldThisTick()` /
+   `GetForwardWorldThisTick()` / `GetWheelRadiusCm()`.
+
+Конфиг `UVehicleBuoyancyData` (PrimaryDataAsset; ассет или GC-safe transient-дефолты, прогрев
+`PrimeConfigs()` в `BeginPlay` — физический поток читает только готовые данные):
+
+| Параметр | Дефолт | Примечание |
+|---|---|---|
+| `PontoonLocalOffsets` | 8 точек (см. выше) | Понтоны днища, chassis-local, см (cpp-ctor) |
+| `PontoonRadiusCm` | 45 | Радиус понтона: `s01 = Depth / (2R)` |
+| `TotalDisplacedVolumeM3` | 5.2 | Водоизмещение герметичного кузова, м³ |
+| `WaterLinearDrag` | 1.8 | 1/с, линейный drag против течения (НЕЯВНАЯ интеграция) |
+| `WaterAngularDrag` | 2.5 | 1/с, угловой drag корпуса (НЕЯВНАЯ интеграция) |
+| `WheelPaddleThrustScale` | 1.0 | 0 = гребной эффект выключен |
+| `MaxPaddleForcePerWheelN` | 1200 | Н, жёсткий потолок гребной тяги одного колеса (8 колёс ≈ 9.6 кН) |
+
+Телеметрия (F3): сферы понтонов от интерполированного трансформа кузова — **синие** над
+водой, **циан** под водой + **зелёная** стрелка выталкивающей силы; над кузовом строка
+`BUOYANCY IN WATER hull 37% submerged`. Для HUD/BP — `bIsInWater` и `HullSubmergedPercent`
+(Transient, BlueprintReadOnly, POD-мирроры physics thread).
+
 ---
 
 ## 4. Дефолты из коробки (`VehicleConfigData`)
@@ -374,6 +471,7 @@ dt=min..max speed=... omega=... grounded=... maxLoad=... Z=...` — истина
 | **Transmission** (h) | Reverse 3.2, `bAutoGearbox = true`, ShiftUp 3200 / ShiftDown 1800 RPM (1→2 ≈ 45 км/ч при r=62 см), cooldown 0.6 c, FinalDrive 4.4, LowRange ×2.7, КПД 0.85 |
 | **Engine** | Idle 800 / Max 6500 RPM, RPMInterp 6, `TorqueCurve = null`, торможение двигателем 80 Н·м, throttle interp 12 |
 | **Wheel** | Rest 50 / Travel 35 см, Spring 700 Н/см, Damper 70 Н/(см/с), BumpStop 200, Capsule 62/62 см, R колеса 62 см, инерция 1.5, Crr 0.015, LongitudinalGripScale 1.0 / LateralGripScale 1.0, боковой grip 100 см/с, stick-якорь покоя: порог 60 см/с, 300 Н/см / 40 Н/(см/с), дуга ≤ 4 см (`SwingArmArcMaxForwardCm`, `ArmLayout` = Longitudinal, «+» = шарнир вперёд), Camber 8°, ABS вкл 0.9·μ, free-spin потолок 1650 RPM |
+| **Buoyancy** (cpp-ctor + h) | `PontoonLocalOffsets` = 8 точек (X ±240/±80, Y ±110, Z −35), R понтона 45 см, `TotalDisplacedVolumeM3` 5.2, LinearDrag 1.8, AngularDrag 2.5, Paddle 1.0, `MaxPaddleForcePerWheelN` 1200 Н |
 
 Прочие дефолты кода: масса 3000 кг, COM −15 см, колея 160 см, AxleDependency 0.2,
 ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, boom камеры 800 см.
@@ -423,6 +521,15 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
     гидротрансформатор добавляет до ×1.6 момента. Auto brake hold снимается сырым газом в сторону
     включённой передачи с первого тика (откат ~1 км/ч старту не мешает: reverse-as-brake пропускает
     газ в сторону включённой передачи как ТЯГУ, а не тормоз; холд под газом не пере-защёлкивается).
+14. **Вода**: расставить `AVehicleWaterBody` (верхняя грань бокса = зеркало; перекрывающиеся
+    каскадные секции стыкуются бесшовно — побеждает максимальная глубина), меш зеркала —
+    опция. 5.2 м³ водоизмещения против ~3.2 т массы; `TotalDisplacedVolumeM3` меньше — осадка
+    глубже. Течение задаётся в ЛОКАЛЬНЫХ осях зоны (поворот секции вдоль русла, наклон по
+    уклону, Z<0 — водопад). На плаву подвеска теряет грунт — колёса свободно крутятся.
+15. **Гребля на колёсах**: опущенные в воду вращающиеся колёса толкают корпус вдоль своей
+    рулевой оси (`WheelPaddleThrustScale`) — в воде рулим выворотом колёс и газом, как на
+    гребном колесе. `WheelPaddleThrustScale = 0` — чистая баржа без гребли. В брод по колёса
+    тяга добавляется к обычному сцеплению с грунтом (буксующие в воде колёса помогают).
 
 ---
 
@@ -434,7 +541,10 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
 - Axle: линия между точками контакта L/R + steer/dependency/diff-lock (cyan = open, yellow = locked);
 - Wheel: линия хардпоинт→контакт (green = grounded, red = airborne), сфера контакта,
   compression % / load N / omega / slip рад/с / stick|SLIDE; при активном stick-якоре покоя —
-  жёлтая линия контакт→якорь + сфера якоря и `+anchor X.Xcm` (боковое смещение, см) в тексте.
+  жёлтая линия контакт→якорь + сфера якоря и `+anchor X.Xcm` (боковое смещение, см) в тексте;
+- Buoyancy: сферы понтонов от интерполированного кузова (синие над водой, циан под водой),
+  зелёная стрелка выталкивающей силы у каждого погружённого понтона и строка
+  `BUOYANCY IN WATER hull 37% submerged` над кузовом.
 
 Вся debug-геометрия (линии, сферы, оси координат) рисуется с
 `DepthPriority = SDPG_Foreground` — **depth-тест отключен**, телеметрия видна сквозь кузов,

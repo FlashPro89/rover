@@ -239,6 +239,12 @@ void UVehicleWheelComponent::SetTelemetryEnabled(bool bEnabled)
 	bDrawTelemetry = bEnabled;
 }
 
+float UVehicleWheelComponent::GetWheelRadiusCm() const
+{
+	// Configs are primed on the game thread; the physics thread only reads the cached data.
+	return GetEffectiveConfig().WheelRadiusCm;
+}
+
 // ---------------------------------------------------------------------------
 // Configuration (GC-safe fallbacks)
 // ---------------------------------------------------------------------------

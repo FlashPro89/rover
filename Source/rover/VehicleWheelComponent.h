@@ -211,6 +211,23 @@ public:
 		return NormalLoadN;
 	}
 
+	/** PHYSICS THREAD read (buoyancy paddle model): the wheel center of THIS async tick =
+	 *  hardpoint + down x suspension length, straight from the sweep caches that
+	 *  UpdateSuspensionSweep wrote earlier in the same fixed step. */
+	FVector GetWheelCenterWorldThisTick() const
+	{
+		return HardpointWorldThisTick + DownWorldThisTick * SuspensionLengthCm;
+	}
+
+	/** PHYSICS THREAD read: the steered forward axis of THIS async tick (sweep cache). */
+	const FVector& GetForwardWorldThisTick() const
+	{
+		return ForwardWorldThisTick;
+	}
+
+	/** Rolling radius of the tire from the effective config (UVehicleWheelData::WheelRadiusCm), cm. */
+	float GetWheelRadiusCm() const;
+
 	/** Current spring compression in cm (may exceed the travel inside the bump-stop zone). */
 	float GetCompressionCm() const;
 

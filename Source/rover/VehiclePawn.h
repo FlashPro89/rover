@@ -16,7 +16,9 @@ class UInputAction;
 class UEnhancedInputComponent;
 class UVehiclePowertrainComponent;
 class UVehicleAxleComponent;
+class UVehicleBuoyancyComponent;
 class UVehicleCameraData;
+class AVehicleWaterBody;
 
 /**
  * 8x8 offroad rover pawn.
@@ -85,6 +87,11 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Powertrain")
 	TObjectPtr<UVehiclePowertrainComponent> Powertrain = nullptr;
+
+	/** Water simulation (advanced on the PHYSICS thread from AsyncPhysicsTickActor, after the
+	 *  axle loop): hull pontoon buoyancy, flow drag and the spinning-wheel paddle thrust. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Buoyancy")
+	TObjectPtr<UVehicleBuoyancyComponent> Buoyancy = nullptr;
 
 	// ------------------------------------------------------------------
 	// Steering response
@@ -329,6 +336,22 @@ private:
 	/** Actual chassis mass (after the mass override), cached in BeginPlay. Feeds the per-wheel
 	 *  mass fallback inside the wheels' numerical-stability clamps. */
 	float CachedChassisMassKg = 3000.f;
+
+	// ------------------------------------------------------------------
+	// Water zones
+	// ------------------------------------------------------------------
+
+	/** Every AVehicleWaterBody in the level, refreshed on the game thread (BeginPlay + 1 Hz
+	 *  in Tick). The physics thread only reads the raw pointers and each zone's cached POD
+	 *  snapshot (SampleWaterAt) - no UObject transforms / getters cross the boundary. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<AVehicleWaterBody>> WorldWaterBodies;
+
+	/** Game-thread refresh timer of WorldWaterBodies (1 Hz). */
+	float WaterBodiesRefreshTimer = 0.f;
+
+	/** Collect all AVehicleWaterBody actors of the world (game thread). */
+	void RefreshWaterBodies();
 
 	// ------------------------------------------------------------------
 	// Game thread pipeline helpers

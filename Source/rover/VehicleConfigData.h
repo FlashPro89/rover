@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Engine/DataAsset.h"
+#include "Engine/DataAsset.h" // UDataAsset + UPrimaryDataAsset (UE5)
 #include "VehicleTypes.h"
 #include "VehicleConfigData.generated.h"
 
@@ -371,4 +371,85 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera",
 			  meta = (ClampMin = "0.1", UIMin = "0.5", UIMax = "10"))
 	float ReturnInterpSpeed = 3.0f;
+};
+
+/**
+ * Designer-facing WATER (boat hull) tuning for UVehicleBuoyancyComponent.
+ *
+ * The sealed rover hull floats like a boat: an array of chassis-local PONTOON sampling points
+ * around the keel each contribute their share of the total displaced volume (Archimedes lift
+ * along the water-zone surface normal), plus hydrodynamic drag against the zone flow velocity
+ * and the spinning-wheel paddle thrust.
+ * Units are "designer friendly": volumes in m^3, lengths in cm.
+ */
+UCLASS(BlueprintType)
+class ROVER_API UVehicleBuoyancyData : public UPrimaryDataAsset
+{
+	GENERATED_BODY()
+
+public:
+	UVehicleBuoyancyData();
+
+	/** Hull pontoon sampling points, chassis-local cm. Default: 8 points around the keel
+	 *  (X = +/-240, +/-80; Y = +/-110; Z = -35). More points = smoother hull contact. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy")
+	TArray<FVector> PontoonLocalOffsets;
+
+	/** Buoyancy sampling radius of one pontoon, cm. The submerged fraction of a pontoon is
+	 *  DepthCm / (2 x PontoonRadiusCm), clamped to 0..1 (full immersion at one diameter). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy",
+			  meta = (ClampMin = "1", UIMin = "10", UIMax = "150", Units = "cm"))
+	float PontoonRadiusCm = 45.f;
+
+	/** Total displaced volume of the sealed boat hull, m^3: with water at 1000 kg/m^3 the hull
+	 *  displaces 5.2 t of water - confidently above the ~3.2 t rover mass (never sinks). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy",
+			  meta = (ClampMin = "0.01", UIMin = "0.5", UIMax = "30"))
+	float TotalDisplacedVolumeM3 = 5.2f;
+
+	/** Ceiling for the SUMMED Archimedes lift of ALL pontoons, in multiples of the vehicle
+	 *  weight: while deeply submerged the hull can never push harder than this fraction, so a
+	 *  dive-in from the shore rises back to the waterline smoothly instead of catapulting the
+	 *  rover out of the water. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy",
+			  meta = (ClampMin = "1", ClampMax = "5", UIMin = "1", UIMax = "3"))
+	float MaxBuoyancyLiftWeightFactor = 1.8f;
+
+	/** Linear hydrodynamic drag, 1/s: F = -drag x submerged_water_mass x v_relative_to_flow,
+	 *  integrated IMPLICITLY (the force is divided by 1 + drag x m_water x dt / m_chassis):
+	 *  the per-step velocity change v / (1 + ...) can never cross zero, so the first water
+	 *  contact at speed brakes hard without kicking the rover backward. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Drag",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
+	float WaterLinearDrag = 1.8f;
+
+	/** Vertical (world Z) flat-bottom drag multiplier: the wide hull slams against the water
+	 *  while submerging / surfacing, so the vertical drag rate runs at WaterLinearDrag x this
+	 *  multiplier and integrates IMPLICITLY (force divided by 1 + rate x m_water / m_hull x
+	 *  dt) - unconditionally stable at the fixed async step, it can never reverse the vertical
+	 *  velocity within one tick. This is the anti-catapult water-entry damping. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Drag",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
+	float VerticalDragMultiplier = 4.f;
+
+	/** Angular hydrodynamic drag, 1/s: T = -drag x entrained_water_inertia x omega, integrated
+	 *  IMPLICITLY (the torque is divided by 1 + drag x dt): the damper can never reverse the
+	 *  hull spin within one fixed step - no explicit dt-cap needed. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Drag",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
+	float WaterAngularDrag = 2.5f;
+
+	/** Paddle thrust multiplier of the spinning wheels: 0 disables the wheel-paddle effect. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Paddle",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "10"))
+	float WheelPaddleThrustScale = 1.0f;
+
+	/** Physical ceiling of the paddle thrust of ONE wheel, Newtons (applied both ways). The
+	 *  default 1200 N x 8 wheels ~ 9.6 kN total drives the ~3.2 t rover on water to a
+	 *  realistic 10-14 km/h against the hull drag - full throttle afloat can no longer fire
+	 *  the vehicle out of the river like a torpedo (the raw slip-linear model peaked at
+	 *  several kN per wheel with no bound at all). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Paddle",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "5000", Units = "N"))
+	float MaxPaddleForcePerWheelN = 1200.f;
 };

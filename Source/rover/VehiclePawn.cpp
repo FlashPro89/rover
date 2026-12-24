@@ -2,9 +2,11 @@
 
 #include "VehiclePawn.h"
 #include "VehicleAxleComponent.h"
+#include "VehicleBuoyancyComponent.h"
 #include "VehicleConfigData.h"
 #include "VehiclePhysicsThread.h"
 #include "VehiclePowertrainComponent.h"
+#include "VehicleWaterBody.h"
 #include "VehicleWheelComponent.h"
 
 #include "Camera/CameraComponent.h"
@@ -13,6 +15,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/Scene.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/PlayerController.h"
@@ -70,6 +73,10 @@ AVehiclePawn::AVehiclePawn()
 
 	// Powertrain component (advanced on the PHYSICS thread from AsyncPhysicsTickActor).
 	Powertrain = CreateDefaultSubobject<UVehiclePowertrainComponent>(TEXT("Powertrain"));
+
+	// Buoyancy component (advanced on the PHYSICS thread from AsyncPhysicsTickActor, after the
+	// axle loop): boat-hull pontoons, flow drag and the spinning-wheel paddle thrust.
+	Buoyancy = CreateDefaultSubobject<UVehicleBuoyancyComponent>(TEXT("Buoyancy"));
 
 	// 3rd person chase rig.
 	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("CameraBoom"));
@@ -157,6 +164,16 @@ void AVehiclePawn::BeginPlay()
 		Powertrain->Initialize(DrivenAxles);
 		Powertrain->PrimeConfigs();
 	}
+
+	// Water simulation: prime the buoyancy config on the game thread (the physics thread must
+	// never run the lazy NewObject path) and collect the level's water zones (raw pointers +
+	// per-zone snapshot caches only).
+	if (Buoyancy)
+	{
+		Buoyancy->PrimeConfigs();
+	}
+	RefreshWaterBodies();
+
 	SetTelemetryEnabled(bShowDebugTelemetry);
 
 	// Physics-thread context: cache the chassis FPhysicsActorHandle and the REAL body mass once,
@@ -208,6 +225,15 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 	UpdateSteering(DeltaSeconds);
 	PublishControlCommands();
 	UpdateCameraOrbit(DeltaSeconds);
+
+	// Water-zone list refresh (1 Hz, game thread): picks up runtime-spawned AVehicleWaterBody
+	// actors. The physics thread only reads the raw pointers + the zones' cached snapshots.
+	WaterBodiesRefreshTimer += DeltaSeconds;
+	if (Buoyancy && WaterBodiesRefreshTimer >= 1.0f)
+	{
+		WaterBodiesRefreshTimer = 0.f;
+		RefreshWaterBodies();
+	}
 
 	// Async-tick diagnostics flush (1 Hz): the ground truth about the fixed step the physics
 	// thread actually feeds the suspension.
@@ -293,6 +319,10 @@ void AVehiclePawn::SetTelemetryEnabled(bool bEnabled)
 	if (Powertrain)
 	{
 		Powertrain->SetTelemetryEnabled(bEnabled);
+	}
+	if (Buoyancy)
+	{
+		Buoyancy->SetTelemetryEnabled(bEnabled);
 	}
 	for (UVehicleAxleComponent* Axle : Axles)
 	{
@@ -424,6 +454,16 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 	{
 		Powertrain->ApplyCenterDiffLockCoupling();
 	}
+
+	// 6) Water zones (AFTER the axle loop and the center-diff sync: the paddle model reads the
+	//    wheel centers / steer frames cached by THIS tick's sweeps and the FINAL wheel spins).
+	//    Hull pontoon buoyancy (Archimedes along the zone surface normal), hydrodynamic drag
+	//    against the zone flow (the river current carries the rover sideways / downstream) and
+	//    the spinning-wheel paddle thrust - all accumulated straight into ChassisPTBody.
+	if (Buoyancy)
+	{
+		Buoyancy->SimulateBuoyancy(DeltaTime, ChassisPTBody, WorldWaterBodies, Axles);
+	}
 }
 
 void AVehiclePawn::PublishControlCommands()
@@ -470,6 +510,26 @@ void AVehiclePawn::PublishControlCommands()
 	PendingControlCommand.SteerNormalized = SteeringInput;
 	PendingControlCommand.bHandbrake = bHandbrakeActive;
 	PendingControlCommand.bAxleDiffLocked = bAxleDiffLocked;
+}
+
+// ---------------------------------------------------------------------------
+// Water zones (game thread)
+// ---------------------------------------------------------------------------
+
+void AVehiclePawn::RefreshWaterBodies()
+{
+	WorldWaterBodies.Reset();
+	UWorld* World = GetWorld();
+	if (!World || !Buoyancy)
+	{
+		return;
+	}
+	// Collect every water zone of the level; the physics thread dereferences the raw pointers
+	// and each zone's snapshot-cached data only (SampleWaterAt), never UObject transforms.
+	for (TActorIterator<AVehicleWaterBody> WaterIt(World); WaterIt; ++WaterIt)
+	{
+		WorldWaterBodies.Add(*WaterIt);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1153,11 @@ void AVehiclePawn::DrawPawnTelemetry() const
 	{
 		// Powertrain debug string (RPM / gear / range / center diff + auto brake hold flag).
 		Powertrain->DrawDebugTelemetry();
+	}
+	if (Buoyancy)
+	{
+		// Pontoon spheres / lift arrows / hull submersion percent (F3 telemetry).
+		Buoyancy->DrawDebugTelemetry(GetActorTransform());
 	}
 
 	FString Summary =
