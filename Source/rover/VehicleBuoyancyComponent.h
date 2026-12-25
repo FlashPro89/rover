@@ -30,8 +30,8 @@ class FRigidBodyHandle_Internal;
  *    weight (MaxBuoyancyLiftWeightFactor) so a deep dive-in surfaces gently, never catapults;
  *  - hydrodynamic drag acts against the FLOW velocity of the zone (RelVel = PointVel -
  *    FlowVel), so a river current honestly carries the rover sideways and downstream; ALL
- *    hydrodynamic terms (the in-plane linear drag, the vertical flat-bottom term at
- *    VerticalDragMultiplier x WaterLinearDrag, and the global angular drag) integrate
+ *    hydrodynamic terms (the in-plane linear drag, the vertical flat-bottom term at the
+ *    WaterVerticalDampingScale-scaled per-pontoon base, and the global angular drag) integrate
  *    IMPLICITLY, F = -c * v / (1 + c * dt / m) - unconditionally stable, none of them can
  *    reverse the hull velocity / spin within one fixed step, so a fast water entry never
  *    kicks the rover backward;

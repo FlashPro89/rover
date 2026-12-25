@@ -176,10 +176,13 @@ void UVehicleBuoyancyComponent::SimulateBuoyancy(float FixedDeltaTime,
 		(TotalLiftN > MaxTotalLiftN && TotalLiftN > KINDA_SMALL_NUMBER) ? MaxTotalLiftN / TotalLiftN : 1.f;
 
 	// Drag rates (1/s against the moved water mass): the in-plane term keeps the plain linear
-	// model, the world-Z term is the WIDE FLAT BOTTOM resistance - the hull slams against the
-	// water while submerging / surfacing - scaled up by the config multiplier.
+	// model; the world-Z term is the WIDE FLAT BOTTOM resistance - the hull slams against the
+	// water while submerging / surfacing - built from a deliberately WEAK per-pontoon base
+	// (N per m/s of vertical slip; the old honey-thick damping killed every splash bounce)
+	// scaled by WaterVerticalDampingScale, so a dive-in noses deep under and settles with
+	// 1-2 heavy waterline oscillations instead of a dead plunge.
 	const float InPlaneDragRate = Cfg.WaterLinearDrag;
-	const float VerticalDragRate = Cfg.WaterLinearDrag * Cfg.VerticalDragMultiplier;
+	const float VerticalDampNPerMPerS = 1200.0f * Cfg.WaterVerticalDampingScale;
 
 	// PASS 2 - apply: clamped Archimedes lift + hydrodynamic drag per pontoon.
 	for (int32 PontoonIndex = 0; PontoonIndex < PontoonCount; ++PontoonIndex)
@@ -208,7 +211,7 @@ void UVehicleBuoyancyComponent::SimulateBuoyancy(float FixedDeltaTime,
 		// rover sideways / downstream (RelVel -> 0 means the hull drifts with the water).
 		const float MovedWaterMassKg = VolumeSubmergedM3 * Density;
 		if (MovedWaterMassKg > KINDA_SMALL_NUMBER &&
-			(InPlaneDragRate > KINDA_SMALL_NUMBER || VerticalDragRate > KINDA_SMALL_NUMBER))
+			(InPlaneDragRate > KINDA_SMALL_NUMBER || VerticalDampNPerMPerS > KINDA_SMALL_NUMBER))
 		{
 			const FVector PointVel = RoverPhysicsThread::GetVelocityAtPoint(ChassisPTBody, PontoonWorld);
 			const FVector RelVel = PointVel - FlowVel; // cm/s
@@ -233,11 +236,17 @@ void UVehicleBuoyancyComponent::SimulateBuoyancy(float FixedDeltaTime,
 				DragN += -RelVelInPlane * (InPlaneDragCoeffKgPerS * CmToM / InPlaneImplicitDenominator);
 			}
 
-			// Vertical (Z) flat-bottom drag: the anti-catapult water-entry term. Integrated
-			// IMPLICITLY - the force is divided by (1 + rate * m_water / m_hull * dt), so the
-			// per-tick velocity change is v / (1 + rate * m_water / m_hull * dt): the damper
-			// mathematically CANNOT reverse the vertical velocity within one step, no matter
-			// how hard the hull slams into the water.
+			// Vertical (Z) flat-bottom damping: the anti-catapult water-entry term, faded in
+			// with the pontoon's own Submerged01 (a barely-touched pontoon cannot fight the
+			// dive-in, so the hull noses deep under before the damping bites). The base is a
+			// PER-PONTOON coefficient (1200 * WaterVerticalDampingScale N per m/s, converted
+			// by CmToM exactly once), expressed in the rate form c * Submerged01 / m_water so
+			// the INTEGRATION stays IMPLICIT: the force is divided by
+			// (1 + rate * m_water / m_hull * dt), the per-tick velocity change
+			// v / (1 + ...) mathematically CANNOT reverse the vertical velocity within one
+			// step, no matter how hard the hull slams into the water - while the weak base
+			// leaves 1-2 heavy bounces on the waterline before the hull settles.
+			const float VerticalDragRate = VerticalDampNPerMPerS * Submerged01 / MovedWaterMassKg;
 			if (VerticalDragRate > KINDA_SMALL_NUMBER && !FMath::IsNearlyZero(RelVel.Z))
 			{
 				const float ImplicitDenominator =

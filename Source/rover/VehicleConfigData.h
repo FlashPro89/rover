@@ -423,14 +423,16 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
 	float WaterLinearDrag = 1.8f;
 
-	/** Vertical (world Z) flat-bottom drag multiplier: the wide hull slams against the water
-	 *  while submerging / surfacing, so the vertical drag rate runs at WaterLinearDrag x this
-	 *  multiplier and integrates IMPLICITLY (force divided by 1 + rate x m_water / m_hull x
-	 *  dt) - unconditionally stable at the fixed async step, it can never reverse the vertical
-	 *  velocity within one tick. This is the anti-catapult water-entry damping. */
+	/** Vertical (world Z) water damping scale: multiplies the base per-pontoon damping
+	 *  coefficient (1200 N per m/s of vertical slip at scale 1) of the flat-bottom water
+	 *  entry. The weak base integrates IMPLICITLY (force divided by 1 + c x dt / m_hull) -
+	 *  unconditionally stable at the fixed async step, it can never reverse the vertical
+	 *  velocity within one tick - yet keeps enough energy for a shore dive-in to nose deep
+	 *  under and settle after 1-2 heavy oscillations on the waterline (no honey effect).
+	 *  Below ~0.3 the hull bounces like a cork, above ~3 the old dead-plunge feel returns. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Buoyancy|Drag",
-			  meta = (ClampMin = "0", UIMin = "0", UIMax = "20"))
-	float VerticalDragMultiplier = 4.f;
+			  meta = (ClampMin = "0.1", ClampMax = "5.0"))
+	float WaterVerticalDampingScale = 1.0f;
 
 	/** Angular hydrodynamic drag, 1/s: T = -drag x entrained_water_inertia x omega, integrated
 	 *  IMPLICITLY (the torque is divided by 1 + drag x dt): the damper can never reverse the
