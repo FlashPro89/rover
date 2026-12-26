@@ -33,6 +33,9 @@ class AVehicleWaterBody;
  *    rover) + wheel/suspension close-up camera, toggled by hotkey. Tuning: UVehicleCameraData.
  *  - Axles added in a Blueprint are auto-discovered in BeginPlay, sorted front-to-back
  *    by local X, and the wheelbase is computed automatically (used for Ackermann).
+ *  - Spawn: the pawn auto-possesses Player0 (level-placed, no GameMode needed), then relocates
+ *    ONCE to the engine-chosen APlayerStart (tags / occupation aware) with a ResetPhysics
+ *    teleport + configurable lift; levels without a PlayerStart keep the placed pose.
  *  - Enhanced Input: Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle,
  *    AxleDiffLockToggle, DebugDrawToggle, CameraToggle, Look (mouse) and GamepadLook (right stick).
  */
@@ -66,6 +69,24 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Chassis",
 			  meta = (ClampMin = "2", ClampMax = "20", UIMin = "2", UIMax = "10"))
 	float MaxSuspensionGForce = 4.f;
+
+	// ------------------------------------------------------------------
+	// Spawn placement
+	// ------------------------------------------------------------------
+
+	/** True: on the FIRST possession the pawn relocates to the PlayerStart selected by the engine
+	 *  (AGameModeBase::FindPlayerStart - honors PlayerStart tags / occupation), instead of staying
+	 *  where the pawn is placed in the level (AutoPossessPlayer captures the pawn in place and the
+	 *  GameMode never runs SpawnDefaultPawnFor). No PlayerStart in the level: the placed pose is
+	 *  kept and a warning is logged. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Spawn")
+	bool bSpawnAtPlayerStart = true;
+
+	/** Vertical lift above the PlayerStart origin, cm: lets the wheel colliders start clear of the
+	 *  ground (axles hang below the chassis origin); the suspension settles the short drop. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Spawn",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "200"))
+	float SpawnHeightOffsetCm = 25.f;
 
 	// ------------------------------------------------------------------
 	// Axles
@@ -269,6 +290,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Vehicle")
 	void SetTelemetryEnabled(bool bEnabled);
 
+	/** APawn hook: the level-placed pawn is possessed in place (AutoPossessPlayer), so the very
+	 *  first possession performs the one-shot PlayerStart relocation (see MoveToPlayerStart). */
+	virtual void PossessedBy(AController* NewController) override;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
@@ -356,6 +381,13 @@ private:
 	// ------------------------------------------------------------------
 	// Game thread pipeline helpers
 	// ------------------------------------------------------------------
+
+	/** One-shot spawn relocation (game thread): move to the engine-chosen APlayerStart with a
+	 *  ResetPhysics teleport (zeroes the chassis body velocities) + SpawnHeightOffsetCm lift. */
+	void MoveToPlayerStart(AController* NewController);
+
+	/** True after the first PlayerStart relocation (PossessedBy) - the pawn never moves again. */
+	bool bSpawnRelocationDone = false;
 
 	/** Discover Blueprint-added axles, sort them front-to-back by local X. */
 	void ResolveAxles();

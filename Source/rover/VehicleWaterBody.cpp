@@ -25,13 +25,15 @@ AVehicleWaterBody::AVehicleWaterBody()
 
 	WaterSurfaceMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("WaterSurfaceMesh"));
 	WaterSurfaceMesh->SetupAttachment(WaterVolume);
-	// Default visual: the stock engine Cube primitive (100 x 100 x 100 cm). OnConstruction
-	// stretches it 1-to-1 over the whole WaterVolume, so the mirror always matches the zone.
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> WaterCubeMeshFinder(TEXT("/Engine/BasicShapes/Cube"));
-	if (WaterCubeMeshFinder.Succeeded())
+	// Default visual: the stock engine Plane primitive (a flat 100 x 100 x 1 cm quad).
+	// OnConstruction pins it to the TOP face of the WaterVolume, so the mirror always
+	// matches the zone footprint.
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> WaterPlaneMeshFinder(TEXT("/Engine/BasicShapes/Plane"));
+	if (WaterPlaneMeshFinder.Succeeded())
 	{
-		WaterSurfaceMesh->SetStaticMesh(WaterCubeMeshFinder.Object);
+		WaterSurfaceMesh->SetStaticMesh(WaterPlaneMeshFinder.Object);
 	}
+	// Purely cosmetic: the water zone never collides, buoyancy is sampled analytically.
 	WaterSurfaceMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	WaterSurfaceMesh->SetGenerateOverlapEvents(false);
 }
@@ -42,14 +44,16 @@ void AVehicleWaterBody::OnConstruction(const FTransform& Transform)
 
 	if (WaterSurfaceMesh)
 	{
-		WaterSurfaceMesh->SetRelativeLocation(FVector::ZeroVector);
 		if (WaterVolume)
 		{
-			// The engine Cube primitive is 100 x 100 x 100 cm: scale it to cover the FULL
-			// (unscaled) volume extent so the visual mirror matches the physics box exactly.
+			// The engine Plane primitive is a flat 100 x 100 x 1 cm quad: pin it to the TOP face
+			// of the volume (Z = +Extent.Z) and stretch its X / Y footprint 1-to-1 over the
+			// (unscaled) volume extent, so the visual mirror matches the physics box surface
+			// exactly. No Z scale: the plane is flat, and any actor scale reaches it through the
+			// attachment chain (scale ownership stays with the volume transform).
 			const FVector Extent = WaterVolume->GetUnscaledBoxExtent();
-			WaterSurfaceMesh->SetRelativeScale3D(FVector(Extent.X * 2.f / 100.f, Extent.Y * 2.f / 100.f,
-				Extent.Z * 2.f / 100.f));
+			WaterSurfaceMesh->SetRelativeLocation(FVector(0.f, 0.f, Extent.Z));
+			WaterSurfaceMesh->SetRelativeScale3D(FVector(Extent.X * 2.f / 100.f, Extent.Y * 2.f / 100.f, 1.f));
 		}
 	}
 

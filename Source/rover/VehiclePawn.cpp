@@ -18,7 +18,9 @@
 #include "EngineUtils.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
+#include "GameFramework/GameModeBase.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerStart.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
@@ -212,6 +214,72 @@ void AVehiclePawn::BeginPlay()
 
 	// Telemetry anchors: no seeding required - the debug draw reads the INTERPOLATED visual
 	// transforms (Chassis / TireMesh) directly, they are valid from the very first rendered frame.
+}
+
+void AVehiclePawn::PossessedBy(AController* NewController)
+{
+	Super::PossessedBy(NewController);
+
+	// Level-placed pawn with AutoPossessPlayer = Player0: possession wins over the GameMode's
+	// RestartPlayerAtPlayerStart (the controller already holds a pawn, so SpawnDefaultPawnFor is
+	// skipped and the PlayerStart actor is ignored). Relocate to it here instead - once, on the
+	// first possession only, so later re-possessions never teleport a driving rover.
+	if (bSpawnAtPlayerStart && !bSpawnRelocationDone && HasAuthority())
+	{
+		MoveToPlayerStart(NewController);
+	}
+}
+
+void AVehiclePawn::MoveToPlayerStart(AController* NewController)
+{
+	bSpawnRelocationDone = true; // one-shot, even if the search below falls back to the placed pose
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	// The engine's official choice first: AGameModeBase::FindPlayerStart honors PlayerStart tags
+	// ("PlayerStart0" for player 0), disabled / occupied starts and keeps Controller->StartSpot in
+	// sync with the rest of the engine. Raw iterator fallback for GameMode-less worlds.
+	AActor* StartSpot = nullptr;
+	if (NewController && World->GetAuthGameMode())
+	{
+		StartSpot = World->GetAuthGameMode()->FindPlayerStart(NewController);
+	}
+	if (!StartSpot)
+	{
+		for (TActorIterator<APlayerStart> StartIt(World); StartIt; ++StartIt)
+		{
+			StartSpot = *StartIt;
+			break;
+		}
+	}
+	if (!StartSpot)
+	{
+		UE_LOG(LogTemp, Warning,
+			   TEXT("[ROVER] bSpawnAtPlayerStart=true but the level has no PlayerStart - keeping the "
+					"placed pose at %s"),
+			   *GetActorLocation().ToString());
+		return;
+	}
+
+	// Yaw-only rotation (pitch / roll stay level) + a small lift so the wheel colliders below the
+	// chassis origin start clear of the ground; the suspension settles the drop. ResetPhysics also
+	// re-initializes the simulating chassis body (zero velocities - no residual spawn motion).
+	const FVector TargetLocation = StartSpot->GetActorLocation() + FVector(0.f, 0.f, SpawnHeightOffsetCm);
+	const FRotator TargetRotation = FRotator(0.f, StartSpot->GetActorRotation().Yaw, 0.f);
+	SetActorLocationAndRotation(TargetLocation, TargetRotation, false, nullptr, ETeleportType::ResetPhysics);
+	if (Chassis)
+	{
+		Chassis->SetPhysicsLinearVelocity(FVector::ZeroVector);
+		Chassis->SetPhysicsAngularVelocityInRadians(FVector::ZeroVector);
+	}
+
+	UE_LOG(LogTemp, Display,
+		   TEXT("[ROVER] Spawn relocation: PlayerStart '%s' at %s yaw=%.0f (lift=%.0fcm)"),
+		   *StartSpot->GetName(), *TargetLocation.ToString(), TargetRotation.Yaw, SpawnHeightOffsetCm);
 }
 
 void AVehiclePawn::Tick(float DeltaSeconds)

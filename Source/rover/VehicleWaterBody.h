@@ -16,9 +16,9 @@ struct FPropertyChangedEvent;
  *
  *  - Root: UBoxComponent water volume, QUERY ONLY - it never physically blocks the rover
  *    (the buoyancy math samples the box analytically, no solver contact is ever generated).
- *  - UStaticMeshComponent water-surface visual, by default the stock /Engine/BasicShapes/Cube
- *    (100 x 100 x 100 cm), auto-fitted 1-to-1 over the whole volume in OnConstruction
- *    (no collision, purely cosmetic).
+ *  - UStaticMeshComponent water-surface visual, by default the stock flat /Engine/BasicShapes/Plane
+ *    (100 x 100 x 1 cm quad), pinned to the TOP face of the volume in OnConstruction and
+ *    stretched 1-to-1 over its X / Y footprint (no collision, purely cosmetic).
  *  - The TOP face of the box is the WATER SURFACE: rotating / tilting the actor tilts the
  *    surface and carries the local flow vector with it (river sections along a winding
  *    stream, riverbed slopes, a local -Z flow for waterfall columns).
@@ -40,8 +40,9 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Water")
 	TObjectPtr<UBoxComponent> WaterVolume = nullptr;
 
-	/** Visual water surface mesh (defaults to the engine Cube, auto-fitted 1-to-1 over the
-	 *  whole volume in OnConstruction; no collision, purely cosmetic). */
+	/** Visual water surface mesh (defaults to the flat engine Plane, pinned to the TOP face of
+	 *  the volume and auto-fitted 1-to-1 over its footprint in OnConstruction; no collision,
+	 *  purely cosmetic). */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vehicle|Water")
 	TObjectPtr<UStaticMeshComponent> WaterSurfaceMesh = nullptr;
 
@@ -80,8 +81,8 @@ public:
 
 	virtual void Tick(float DeltaSeconds) override;
 
-	/** Actor reconstruction hook (spawn + any editor change / move): keep the visual cube
-	 *  fitted 1-to-1 over the volume and immediately re-publish the physics-thread snapshot. */
+	/** Actor reconstruction hook (spawn + any editor change / move): keep the visual plane
+	 *  pinned to the volume TOP face and immediately re-publish the physics-thread snapshot. */
 	virtual void OnConstruction(const FTransform& Transform) override;
 
 protected:

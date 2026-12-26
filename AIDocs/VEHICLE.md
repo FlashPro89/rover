@@ -160,6 +160,11 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 `Buoyancy->SimulateBuoyancy` (плавучесть/течение/гребные колёса, п. 3.6).
 Плюс: сглаживание руля и reverse-as-brake на GT, две камеры (Chase / Wheel close-up, клавиша C),
 `AutoPossessPlayer = Player0`, runtime-фолбэк инпута без ассетов.
+Спавн: AutoPossessPlayer захватывает пешку на месте размещения (GameMode пропускает
+SpawnDefaultPawnFor), поэтому при первом possess пешка ОДИН РАЗ переносится в PlayerStart,
+выбранный движком (`AGameModeBase::FindPlayerStart` — теги/занятость; фолбэк — первый
+`APlayerStart` в уровне): телепорт `ETeleportType::ResetPhysics` (обнуляет скорости кузова),
+yaw-only разворот и лифт `SpawnHeightOffsetCm`. Нет PlayerStart — пешка остаётся на месте.
 
 | UPROPERTY | Дефолт | Что настроить в BP |
 |---|---|---|
@@ -173,6 +178,7 @@ AddTorque`, силы в кг·см/с² = Н×100; CoM-мир = `X() + R()·Cent
 | `WheelCameraAxleIndex` | 0 | Какая ось в close-up камере (следит за левым колесом) |
 | `DefaultMappingContext` + 9 InputActions | null | Опционально; иначе runtime-фолбэк (ниже) |
 | `bShowDebugTelemetry` | false | F3 в рантайме |
+| `bSpawnAtPlayerStart` / `SpawnHeightOffsetCm` | true / 25 | false — не переносить на PlayerStart; лифт над точкой спавна, см |
 
 Клавиши runtime-фолбэка: **W/S** газ (S = назад), **Space** тормоз, **A/D** руль,
 **LShift** ручник, **L** понижайка, **K** межосевая блокировка, **J** межколёсная блокировка,
