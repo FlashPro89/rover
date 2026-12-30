@@ -184,18 +184,12 @@ public:
 			  meta = (ClampMin = "0", UIMin = "0", UIMax = "300", Units = "cm"))
 	float ExitLiftCm = 90.f;
 
-	/** True: the F-key exit is refused while the hull is floating (Buoyancy reports water and
-	 *  the mean submersion reached ExitBlockSubmersionPercent). The on-foot driver cannot swim,
-	 *  so stepping out of a submerged rover would strand them in the water. */
+	/** True: the F-key exit is refused ONLY while the rover is actually FLOATING (Buoyancy
+	 *  reports water AND not a single wheel touches the ground). A shallow ford at the bank
+	 *  (wheels on the bottom) stays fully exitable, so the driver can step out and walk
+	 *  ashore; a floating rover is a no-exit zone (the driver cannot swim). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver")
 	bool bBlockExitWhileInWater = true;
-
-	/** Mean hull submersion (0..100%) at / above which the exit is blocked while
-	 *  bBlockExitWhileInWater is true. Shallow fords stay exitable (only wheels / the lowest
-	 *  pontoons splash, the mean stays low); a floating rover is a no-exit zone. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver",
-			  meta = (ClampMin = "0", ClampMax = "100", UIMin = "0", UIMax = "100"))
-	float ExitBlockSubmersionPercent = 15.f;
 
 	/** Seat the driver: hide + park the character, hand control back to the vehicle, release the
 	 *  neutral latch and the forced parking brake. */
@@ -205,8 +199,8 @@ public:
 	/** Step out: resolve a swept-safe exit point (left side first, right side as fallback),
 	 *  spawn / reuse the driver character, put the gearbox in neutral + parking brake and hand
 	 *  control to the character. The possession itself is STAGED (see ResolvePendingPawnSwap):
-	 *  it must never run inside the Enhanced Input dispatch. Refused while the hull is
-	 *  floating (IsExitBlockedByWater). */
+	 *  it must never run inside the Enhanced Input dispatch. Refused ONLY while the rover is
+	 *  floating in water with no wheel on the ground (IsExitBlockedByWater). */
 	UFUNCTION(BlueprintCallable, Category = "Vehicle|Driver")
 	void ExitVehicle();
 
@@ -226,8 +220,8 @@ public:
 		return CachedDriverCharacter;
 	}
 
-	/** True when the F-key exit is currently refused: the hull is in water with the mean
-	 *  submersion at / above ExitBlockSubmersionPercent (bBlockExitWhileInWater gate). */
+	/** True when the F-key exit is currently refused: the hull is in water AND no wheel touches
+	 *  the ground (the rover is actually floating - a shallow ford stays exitable). */
 	UFUNCTION(BlueprintPure, Category = "Vehicle|Driver")
 	bool IsExitBlockedByWater() const;
 
@@ -416,6 +410,12 @@ private:
 		/** Inter-wheel (axle) differential lock state (J key): pushed into every axle each tick
 		 *  via Axle->SetAxleDiffLocked. */
 		bool bAxleDiffLocked = false;
+
+		/** Driverless parking lock (no controller seated, game-thread mirror): the async tick
+		 *  force-publishes zero throttle, full service brake and the parking-brake torque to
+		 *  ALL axles (bypassing the per-axle bHandbrakeAxle flag) so the abandoned rover
+		 *  stands dead still. */
+		bool bParkedNoDriver = false;
 	};
 
 	FCriticalSection ControlCommandCriticalSection;
@@ -460,6 +460,15 @@ private:
 	 *  seated inside the rover. */
 	UPROPERTY(Transient)
 	TObjectPtr<ARoverCharacter> CachedDriverCharacter = nullptr;
+
+	/** Driverless parking lock (game-thread mirror of GetController() == nullptr, refreshed in
+	 *  Tick). Crosses to the physics thread inside the control snapshot (FVehicleControlCommand::
+	 *  bParkedNoDriver - a plain bool, the same atomic-enough contract as the diff-lock
+	 *  toggles; GetController() itself is a UObject accessor and must never run on the physics
+	 *  thread). An unpossessed rover force-locks zero throttle + full service brake + parking
+	 *  brake on ALL axles so an abandoned rover on a river-bank slope never rolls into the
+	 *  water. */
+	bool bDriverlessParkLock = false;
 
 	// ------------------------------------------------------------------
 	// Staged pawn swap (F-key enter / exit)

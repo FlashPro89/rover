@@ -303,6 +303,13 @@ void AVehiclePawn::Tick(float DeltaSeconds)
 	// control loss bug); the same-frame deferral keeps the swap latency at zero visible cost.
 	ResolvePendingPawnSwap();
 
+	// Driverless parking lock (game thread): refresh the mirror right AFTER the staged swap so
+	// the exit frame already locks the rover and the re-enter frame already unlocks it. This
+	// plain-bool mirror is the ONLY cross-thread channel for the controller state: the physics
+	// thread reads it through the control snapshot (bParkedNoDriver), never via GetController()
+	// (a game-thread UObject accessor).
+	bDriverlessParkLock = (Controller == nullptr);
+
 	// Game thread pipeline: steering smoothing -> control snapshot -> camera -> debug draws.
 	// NO simulation work here: sweeps, suspension/tire forces and the powertrain all run inside
 	// AsyncPhysicsTickActor on the physics thread at the fixed async step, fully decoupled from
@@ -463,11 +470,23 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 	DiagnosticMinTickDt = FMath::Min(DiagnosticMinTickDt, DeltaTime);
 	DiagnosticMaxTickDt = FMath::Max(DiagnosticMaxTickDt, DeltaTime);
 
-	// Swap out the latest control snapshot (five PODs under one light critical section per tick).
+	// Swap out the latest control snapshot (six PODs under one light critical section per tick).
 	FVehicleControlCommand Command;
 	{
 		FScopeLock ControlLock(&ControlCommandCriticalSection);
 		Command = PendingControlCommand;
+	}
+
+	// Driverless parking lock (physics-thread enforcement): the snapshot's bParkedNoDriver flag
+	// is the game-thread mirror of GetController() == nullptr. Force-lock the parked state EVERY
+	// fixed async tick - no stale input, no scripted call and no physics glitch can ever push
+	// drive torque into an abandoned rover: it stands dead still on full service + parking
+	// brake instead of rolling off the bank slope into the water.
+	if (Command.bParkedNoDriver)
+	{
+		Command.ThrottleCommand = 0.f;
+		Command.BrakeCommand = 1.f;
+		Command.bHandbrake = true;
 	}
 
 	// 1) Synchronized multi-axle steering on the physics thread: every steerable axle scales the
@@ -525,7 +544,11 @@ void AVehiclePawn::AsyncPhysicsTickActor(float DeltaTime, float SimTime)
 			// hangout keeps driving off the loaded wheels).
 			Axle->SetAxleDiffLocked(Command.bAxleDiffLocked);
 			Axle->SetBrakeTorque(ServiceTorque);
-			Axle->SetHandbrakeTorque(AutoHoldTorque + (Axle->UsesHandbrake() ? ParkingTorque : 0.f));
+			// Driverless parking locks the parking-brake channel on EVERY axle (an abandoned
+			// rover on a bank slope must stand dead still on all 8 wheels); a seated driver
+			// keeps the classic rear-only handbrake axles (drifting).
+			const bool bParkThisAxle = (Command.bParkedNoDriver || Axle->UsesHandbrake());
+			Axle->SetHandbrakeTorque(AutoHoldTorque + (bParkThisAxle ? ParkingTorque : 0.f));
 			Axle->SimulateAxle(DeltaTime, ChassisPTBody);
 		}
 	}
@@ -588,13 +611,24 @@ void AVehiclePawn::PublishControlCommands()
 		}
 	}
 
+	// Driverless parking lock (game-thread side of the input handling): with no controller
+	// seated, throttle saturates to zero and the service brake saturates to full BEFORE
+	// publishing - the exact forces the physics thread re-enforces from the bParkedNoDriver
+	// snapshot flag on every async tick.
+	if (bDriverlessParkLock)
+	{
+		ThrottleCommand = 0.f;
+		BrakeCommand = 1.f;
+	}
+
 	// Publish the per-tick commands to the physics thread (single writer, PODs only).
 	FScopeLock ControlLock(&ControlCommandCriticalSection);
 	PendingControlCommand.ThrottleCommand = ThrottleCommand;
 	PendingControlCommand.BrakeCommand = BrakeCommand;
 	PendingControlCommand.SteerNormalized = SteeringInput;
-	PendingControlCommand.bHandbrake = bHandbrakeActive;
+	PendingControlCommand.bHandbrake = bDriverlessParkLock || bHandbrakeActive;
 	PendingControlCommand.bAxleDiffLocked = bAxleDiffLocked;
+	PendingControlCommand.bParkedNoDriver = bDriverlessParkLock;
 }
 
 // ---------------------------------------------------------------------------
@@ -657,14 +691,30 @@ FVector AVehiclePawn::FindSafeExitLocation() const
 
 bool AVehiclePawn::IsExitBlockedByWater() const
 {
-	// Buoyancy->bIsInWater / HullSubmergedPercent are physics-thread POD mirrors - the
-	// sanctioned cross-thread read pattern of this codebase (single POD, "atomic-enough",
-	// the same contract as the wheel state properties read from Tick).
-	if (!bBlockExitWhileInWater || !Buoyancy)
+	// Buoyancy->bIsInWater is a physics-thread POD mirror - the sanctioned cross-thread read
+	// pattern of this codebase (single POD, "atomic-enough", the same contract as the wheel
+	// state properties read from Tick).
+	if (!bBlockExitWhileInWater || !Buoyancy || !Buoyancy->bIsInWater)
 	{
 		return false;
 	}
-	return Buoyancy->bIsInWater && Buoyancy->HullSubmergedPercent >= ExitBlockSubmersionPercent;
+
+	// Softlock guard: block the exit ONLY for a rover that is actually FLOATING - water around
+	// the hull AND not a single wheel touching the bottom. A shallow ford at the bank (wheels
+	// on the ground) stays fully exitable, so the driver can step out and walk ashore.
+	for (const UVehicleAxleComponent* Axle : Axles)
+	{
+		if (!Axle)
+		{
+			continue;
+		}
+		if ((Axle->LeftWheel && Axle->LeftWheel->IsGrounded()) ||
+			(Axle->RightWheel && Axle->RightWheel->IsGrounded()))
+		{
+			return false;
+		}
+	}
+	return true;
 }
 
 void AVehiclePawn::ExitVehicle()
@@ -691,8 +741,7 @@ void AVehiclePawn::ExitVehicle()
 							TEXT("Cannot exit - in water"), nullptr, FColor::Red, 1.f, true);
 		}
 		UE_LOG(LogTemp, Warning,
-			   TEXT("[ROVER] driver: exit blocked - hull %.0f%% submerged (threshold %.0f%%)"),
-			   Buoyancy ? Buoyancy->HullSubmergedPercent : 0.f, ExitBlockSubmersionPercent);
+			   TEXT("[ROVER] driver: exit blocked - rover floating in water with no wheel grounded"));
 		return;
 	}
 

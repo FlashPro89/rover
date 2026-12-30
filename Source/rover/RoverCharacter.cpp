@@ -96,8 +96,15 @@ AVehiclePawn* ARoverCharacter::FindNearestVehicle() const
 		return nullptr;
 	}
 
+	// Enter range gate on the HORIZONTAL distance only, plus a generous vertical tolerance:
+	// the rover can rest deeper in the water or a bit up the bank slope while the player stands
+	// at the shore edge - only the Dist2D counts against the range (the vertical delta must
+	// never shrink it).
+	const FVector CharacterLocation = GetActorLocation();
+	const float EnterRangeHorizontalSq = FMath::Square(EnterRangeHorizontalCm);
+
 	AVehiclePawn* Nearest = nullptr;
-	float NearestDistSq = FMath::Square(InteractRadiusCm);
+	float NearestDistSq = TNumericLimits<float>::Max();
 	for (TActorIterator<AVehiclePawn> VehicleIt(World); VehicleIt; ++VehicleIt)
 	{
 		AVehiclePawn* Vehicle = *VehicleIt;
@@ -106,8 +113,43 @@ AVehiclePawn* ARoverCharacter::FindNearestVehicle() const
 		{
 			continue;
 		}
+		const FVector VehicleLocation = Vehicle->GetActorLocation();
+		const float DistSq = FVector::DistSquared2D(CharacterLocation, VehicleLocation);
+		if (DistSq > EnterRangeHorizontalSq ||
+			FMath::Abs(CharacterLocation.Z - VehicleLocation.Z) > EnterRangeVerticalCm)
+		{
+			continue;
+		}
+		if (DistSq < NearestDistSq)
+		{
+			NearestDistSq = DistSq;
+			Nearest = Vehicle;
+		}
+	}
+	return Nearest;
+}
+
+AVehiclePawn* ARoverCharacter::FindNearestVehicleAnywhere() const
+{
+	// Range-unchecked twin of FindNearestVehicle: the recall target of the softlock insurance
+	// (e.g. the abandoned rover drifted downstream - the player must never be stranded ashore).
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return nullptr;
+	}
+
+	AVehiclePawn* Nearest = nullptr;
+	float NearestDistSq = TNumericLimits<float>::Max();
+	for (TActorIterator<AVehiclePawn> VehicleIt(World); VehicleIt; ++VehicleIt)
+	{
+		AVehiclePawn* Vehicle = *VehicleIt;
+		if (!Vehicle || Vehicle->HasDriver())
+		{
+			continue;
+		}
 		const float DistSq = FVector::DistSquared(GetActorLocation(), Vehicle->GetActorLocation());
-		if (DistSq <= NearestDistSq)
+		if (DistSq < NearestDistSq)
 		{
 			NearestDistSq = DistSq;
 			Nearest = Vehicle;
@@ -119,17 +161,25 @@ AVehiclePawn* ARoverCharacter::FindNearestVehicle() const
 void ARoverCharacter::UpdateVehicleInteraction()
 {
 	NearbyVehicle = FindNearestVehicle();
-	if (!NearbyVehicle)
-	{
-		return;
-	}
-
-	// Hint anchored above the rover. TestBaseActor stays nullptr and Duration 0.f per the
-	// project telemetry convention (a non-null base actor would offset the anchor twice).
 	if (UWorld* World = GetWorld())
 	{
-		DrawDebugString(World, NearbyVehicle->GetActorLocation() + FVector(0.f, 0.f, 220.f),
-						TEXT("Press [F] to Enter Vehicle"), nullptr, FColor::Yellow, 0.f, true);
+		if (NearbyVehicle)
+		{
+			// Hint anchored above the rover. TestBaseActor stays nullptr and Duration 0.f per the
+			// project telemetry convention (a non-null base actor would offset the anchor twice).
+			DrawDebugString(World, NearbyVehicle->GetActorLocation() + FVector(0.f, 0.f, 220.f),
+							TEXT("Press [F] to Enter Vehicle"), nullptr, FColor::Yellow, 0.f, true);
+			return;
+		}
+
+		// Softlock insurance: nothing enterable within the enter range, but a free rover exists
+		// somewhere in the level (it rolled into the water / drifted downstream after the exit).
+		// Show the recall hint above the player - R (or a repeated F) seats them back instantly.
+		if (FindNearestVehicleAnywhere())
+		{
+			DrawDebugString(World, GetActorLocation() + FVector(0.f, 0.f, 220.f),
+							TEXT("Press [R] to Recall to Vehicle"), nullptr, FColor::Cyan, 0.f, true);
+		}
 	}
 }
 
@@ -192,7 +242,8 @@ void ARoverCharacter::ApplyDefaultMappingContext()
 void ARoverCharacter::CreateRuntimeInputFallback()
 {
 	// All assets assigned in the Blueprint child? Nothing to build.
-	if (DefaultMappingContext && MoveForwardAction && MoveRightAction && LookAction && JumpAction && InteractAction)
+	if (DefaultMappingContext && MoveForwardAction && MoveRightAction && LookAction && JumpAction && InteractAction &&
+		RecallAction)
 	{
 		return;
 	}
@@ -228,9 +279,14 @@ void ARoverCharacter::CreateRuntimeInputFallback()
 		InteractAction = NewObject<UInputAction>(this, TEXT("RuntimeCharacterInteractAction"), RF_Transient);
 		InteractAction->ValueType = EInputActionValueType::Boolean;
 	}
+	if (!RecallAction)
+	{
+		RecallAction = NewObject<UInputAction>(this, TEXT("RuntimeCharacterRecallAction"), RF_Transient);
+		RecallAction->ValueType = EInputActionValueType::Boolean;
+	}
 
 	// Keyboard layout: W/S forward (S negated), A/D strafe (A negated), mouse look, Space jump,
-	// F interact (enter vehicle).
+	// F interact (enter vehicle), R recall (softlock insurance).
 	auto MapKey = [this](const UInputAction* Action, const FKey& Key, const bool bNegate)
 	{
 		FEnhancedActionKeyMapping& Mapping = DefaultMappingContext->MapKey(Action, Key);
@@ -248,6 +304,7 @@ void ARoverCharacter::CreateRuntimeInputFallback()
 	MapKey(LookAction, EKeys::MouseY, false);
 	MapKey(JumpAction, EKeys::SpaceBar, false);
 	MapKey(InteractAction, EKeys::F, false);
+	MapKey(RecallAction, EKeys::R, false);
 }
 
 void ARoverCharacter::BindInputActions(UEnhancedInputComponent* Input)
@@ -282,6 +339,10 @@ void ARoverCharacter::BindInputActions(UEnhancedInputComponent* Input)
 	if (InteractAction)
 	{
 		Input->BindAction(InteractAction, ETriggerEvent::Started, this, &ARoverCharacter::OnInteractStarted);
+	}
+	if (RecallAction)
+	{
+		Input->BindAction(RecallAction, ETriggerEvent::Started, this, &ARoverCharacter::OnRecallStarted);
 	}
 }
 
@@ -335,5 +396,30 @@ void ARoverCharacter::OnInteractStarted(const FInputActionValue& /*Value*/)
 	if (AVehiclePawn* Vehicle = FindNearestVehicle())
 	{
 		Vehicle->EnterVehicle(this);
+		return;
 	}
+
+	// Nothing enterable within the enter range: a repeated F works like R (recall into the
+	// rover wherever it ended up - a water-carried rover must never strand the player ashore).
+	RecallToNearestVehicle();
+}
+
+void ARoverCharacter::OnRecallStarted(const FInputActionValue& /*Value*/)
+{
+	RecallToNearestVehicle();
+}
+
+void ARoverCharacter::RecallToNearestVehicle()
+{
+	// Range-unchecked nearest free rover; AVehiclePawn::EnterVehicle only STAGES the seat swap
+	// and the rover's own TG_PostUpdateWork tick executes it in the SAME frame - instant for
+	// the player, and never inside the Enhanced Input dispatch (see ResolvePendingPawnSwap).
+	if (AVehiclePawn* Vehicle = FindNearestVehicleAnywhere())
+	{
+		Vehicle->EnterVehicle(this);
+		UE_LOG(LogTemp, Display, TEXT("[ROVER] recall: player recalled into %s"), *Vehicle->GetName());
+		return;
+	}
+
+	UE_LOG(LogTemp, Warning, TEXT("[ROVER] recall: no free AVehiclePawn in the level"));
 }

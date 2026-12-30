@@ -21,9 +21,14 @@ class UStaticMeshComponent;
  *  - Camera rig: standard spring arm boom (TargetArmLength = 350 cm, bUsePawnControlRotation)
  *    with a follow camera attached to it.
  *  - Enhanced Input with a runtime fallback (same pattern as AVehiclePawn, no editor assets
- *    required): WASD movement relative to the camera, mouse look, Space jump and F interact.
- *  - Interaction: the nearest free AVehiclePawn within InteractRadiusCm shows the
- *    "Press [F] to Enter Vehicle" hint; pressing F calls TargetVehicle->EnterVehicle(this).
+ *    required): WASD movement relative to the camera, mouse look, Space jump, F interact and
+ *    R recall.
+ *  - Interaction: the nearest free AVehiclePawn within the enter range (horizontal
+ *    EnterRangeHorizontalCm + vertical EnterRangeVerticalCm) shows the "Press [F] to Enter
+ *    Vehicle" hint; pressing F calls TargetVehicle->EnterVehicle(this). Softlock insurance:
+ *    when no rover is in range but one exists in the level (e.g. it drifted into the water),
+ *    R - or a repeated F under the "Press [R] to Recall to Vehicle" hint - instantly seats
+ *    the player back into the nearest free rover (RecallToNearestVehicle).
  *  - No skeletal mesh asset exists in the project (Content/ is off limits for this demo), so a
  *    NoCollision engine cube (/Engine/BasicShapes/Cube) scaled to the capsule silhouette stands
  *    in for the body.
@@ -59,12 +64,21 @@ public:
 	// Interaction
 	// ------------------------------------------------------------------
 
-	/** Radius of the nearest-free-vehicle search and of the on-screen enter hint, cm. */
+	/** Horizontal enter range, cm (FVector::Dist2D to the rover): large enough to board a rover
+	 *  standing deeper in the water or a bit up the bank slope while the player stands at the
+	 *  shore edge. Only the HORIZONTAL distance counts against this range. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Character|Interaction",
-			  meta = (ClampMin = "50", UIMin = "100", UIMax = "1000", Units = "cm"))
-	float InteractRadiusCm = 400.f;
+			  meta = (ClampMin = "50", UIMin = "100", UIMax = "2000", Units = "cm"))
+	float EnterRangeHorizontalCm = 550.f;
 
-	/** Nearest enterable rover (no seated driver, within InteractRadiusCm), refreshed in Tick. */
+	/** Vertical enter tolerance, cm (|dZ| between the character and the rover): lets the player
+	 *  enter from the shore edge even when the rover rests lower in the water or higher on the
+	 *  slope - the vertical delta never shortens the horizontal enter range. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Character|Interaction",
+			  meta = (ClampMin = "0", UIMin = "50", UIMax = "1000", Units = "cm"))
+	float EnterRangeVerticalCm = 350.f;
+
+	/** Nearest enterable rover (no seated driver, within the enter range), refreshed in Tick. */
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Character|Interaction")
 	TObjectPtr<AVehiclePawn> NearbyVehicle = nullptr;
 
@@ -101,13 +115,24 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Character|Input")
 	TObjectPtr<UInputAction> InteractAction = nullptr;
 
+	/** Bool: pressed - recall the player into the nearest free rover anywhere in the level
+	 *  (R key in the runtime fallback; softlock insurance after the rover drifted away). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Character|Input")
+	TObjectPtr<UInputAction> RecallAction = nullptr;
+
 	// ------------------------------------------------------------------
 	// Blueprint helpers
 	// ------------------------------------------------------------------
 
-	/** Nearest AVehiclePawn without a seated driver within InteractRadiusCm, null otherwise. */
+	/** Nearest AVehiclePawn without a seated driver within the enter range (horizontal
+	 *  EnterRangeHorizontalCm + vertical EnterRangeVerticalCm), null otherwise. */
 	UFUNCTION(BlueprintPure, Category = "Character|Interaction")
 	AVehiclePawn* FindNearestVehicle() const;
+
+	/** Softlock insurance: instantly seat the player into the nearest free rover in the level,
+	 *  ignoring the enter range (R key, or a repeated F press while the recall hint is up). */
+	UFUNCTION(BlueprintCallable, Category = "Character|Interaction")
+	void RecallToNearestVehicle();
 
 	/** Zeroes the cached WASD axes: stale axis state must not leak into the next on-foot cycle
 	 *  after the driver seats into the rover (AVehiclePawn::EnterVehicle calls this). */
@@ -122,8 +147,13 @@ private:
 	// Game thread helpers
 	// ------------------------------------------------------------------
 
-	/** Refresh NearbyVehicle and draw the enter hint above the rover while in range. */
+	/** Refresh NearbyVehicle and draw the enter hint above the rover while in range; with a
+	 *  free rover elsewhere in the level, draw the "Press [R] to Recall to Vehicle" hint. */
 	void UpdateVehicleInteraction();
+
+	/** Nearest AVehiclePawn without a seated driver in the WHOLE level (range-unchecked):
+	 *  the recall target of the softlock insurance. */
+	AVehiclePawn* FindNearestVehicleAnywhere() const;
 
 	/** Register the mapping context on the local player when possessed (game-only input mode). */
 	void ApplyDefaultMappingContext();
@@ -145,6 +175,7 @@ private:
 	void OnJumpStarted(const FInputActionValue& Value);
 	void OnJumpCompleted(const FInputActionValue& Value);
 	void OnInteractStarted(const FInputActionValue& Value);
+	void OnRecallStarted(const FInputActionValue& Value);
 
 	/** Cached WASD axes: X = right (-1..1), Y = forward (-1..1). Applied relative to the control
 	 *  (camera) yaw in Tick. */

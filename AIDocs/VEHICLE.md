@@ -13,7 +13,7 @@
 | Файл | Назначение |
 |---|---|
 | `VehiclePawn.h/.cpp` | `AVehiclePawn` — пешка: шасси, камеры, ввод, руление (сглаживание на GT), тормоза; `AsyncPhysicsTickActor` — вся симуляция на physics thread (60 Гц) |
-| `RoverCharacter.h/.cpp` | `ARoverCharacter` — пешка от 3-го лица «пешком»: WASD/мышь/прыжок (runtime-фолбэк инпута), клавиша **F** — поиск ближайшего `AVehiclePawn` (радиус 400 см) и посадка; подсказка `Press [F] to Enter Vehicle` над машиной (п. 3.7) |
+| `RoverCharacter.h/.cpp` | `ARoverCharacter` — пешка от 3-го лица «пешком»: WASD/мышь/прыжок (runtime-фолбэк инпута), клавиша **F** — посадка в ближайший свободный `AVehiclePawn` (горизонталь ≤ 550 см, |dZ| ≤ 350 см); нет машины в зоне, но она есть на уровне — **F**/**R** мгновенный «recall» в неё; подсказки `Press [F] to Enter Vehicle` / `Press [R] to Recall to Vehicle` (п. 3.7) |
 | `VehiclePowertrainComponent.h/.cpp` | `UVehiclePowertrainComponent` — двигатель, КПП, раздатка, межосевой дифференциал (game thread) |
 | `VehicleAxleComponent.h/.cpp` | `UVehicleAxleComponent` — ось: пара колёс, Ackermann, связь подвески, межколёсный дифференциал |
 | `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, боковой stick-якорь покоя, визуал |
@@ -483,14 +483,20 @@ WorldWaterBodies, Axles)` — physics thread, шаг 6 async-тика (посл�
 
 | UPROPERTY | Дефолт | Примечание |
 |---|---|---|
-| `InteractRadiusCm` | 400 | Радиус поиска ближайшего `AVehiclePawn` и появления подсказки |
+| `EnterRangeHorizontalCm` / `EnterRangeVerticalCm` | 550 / 350 | Зона посадки: `Dist2D ≤ 550` И `|dZ| ≤ 350` — посадка с кромки берега к вездеходу в воде или чуть выше по склону (вертикаль не уменьшает радиус) |
 | `MouseLookSensitivity` | 0.25 | °/пиксель мыши (`AddControllerYaw/Pitch`) |
-| `MoveForwardAction` / `MoveRightAction` / `LookAction` / `JumpAction` / `InteractAction` | null | Опционально; иначе runtime-фолбэк: **W/S** вперёд, **A/D** стрейф (негативы), мышь, **Space** прыжок, **F** посадка |
+| `MoveForwardAction` / `MoveRightAction` / `LookAction` / `JumpAction` / `InteractAction` / `RecallAction` | null | Опционально; иначе runtime-фолбэк: **W/S** вперёд, **A/D** стрейф (негативы), мышь, **Space** прыжок, **F** посадка, **R** recall |
 
 В `Tick` персонаж ищет ближайший **свободный** `AVehiclePawn` (`HasDriver()` = `Controller != nullptr`)
-в радиусе `InteractRadiusCm` и вешает над кузовом `DrawDebugString`
-`"Press [F] to Enter Vehicle"` (+220 см, TestBaseActor = nullptr, Duration = 0 — по общему
-соглашению телеметрии). **F** → `Vehicle->EnterVehicle(this)`.
+в зоне посадки (`Dist2D ≤ EnterRangeHorizontalCm` И `|dZ| ≤ EnterRangeVerticalCm`) и вешает над
+кузовом `DrawDebugString` `"Press [F] to Enter Vehicle"` (+220 см, TestBaseActor = nullptr,
+Duration = 0 — по общему соглашению телеметрии). **F** → `Vehicle->EnterVehicle(this)`.
+
+**Recall (страховка от софтлока):** если в зоне посадки машин нет, но свободный `AVehiclePawn`
+на уровне есть (брошенную машину укатило/унесло течение), над игроком появляется подсказка
+`"Press [R] to Recall to Vehicle"`, клавиша **R** (или повторное **F** вне зоны) мгновенно
+возвращает игрока в ближайший свободный вездеход (`RecallToNearestVehicle` → `EnterVehicle`,
+стейдженый обмен владением срабатывает в том же кадре).
 
 **Цикл по F:**
 
@@ -510,6 +516,17 @@ WorldWaterBodies, Axles)` — physics thread, шаг 6 async-тика (посл�
      (стояночный через снапшот команд на ручниковые оси), `Powertrain->SetNeutral(true)`; затем
      `PC->Possess(Driver)` + `SetViewTarget(Driver)`. Беспилотный павн продолжает GT-тик и публикует
      замороженный нулевой снапшот с ручником — никуда не уедет.
+
+      **Жёсткая парковка без водителя** (`bDriverlessParkLock` = `Controller == nullptr`, GT-зеркало
+      → флаг `bParkedNoDriver` в снапшоте команд): и GT (`PublishControlCommands`), и физический
+      поток (`AsyncPhysicsTickActor`) форсируют газ = 0, рабочий тормоз = 1 и стояночный момент на
+      ВСЕ 8 колёс (в обход `bHandbrakeAxle`) — брошенная на склоне берега машина стоит намертво и
+      не укатывается в воду.
+
+Выход заблокирован ТОЛЬКО когда вездеход реально плывёт: `IsExitBlockedByWater()` = `bIsInWater`
+И ни одно колесо не касается грунта (`Wheel::IsGrounded()`). Мелководье/брод у берега (колёса на
+дне) — выход и повторная посадка свободны; блокируется только плавающий без грунта корпус.
+
 
 - **Посадка** (`AVehiclePawn::EnterVehicle`): персонаж прячется (`SetActorHiddenInGame(true)`,
   `SetActorEnableCollision(false)`, `SetActorTickEnabled(false)`) и кэшируется; орбита камеры
@@ -596,9 +613,13 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
     тяга добавляется к обычному сцеплению с грунтом (буксующие в воде колёса помогают).
 16. **Выход/посадка по F** (п. 3.7): первый выход спавнит `ARoverCharacter` слева от кузова
     (право — если слева занято, свип по `ECC_Pawn`), повторные — переиспользуют скрытого персонажа.
-    Без водителя машина стоит на нейтрали + стояночном (телеметрия `Gear N`), газ не отвечает.
-    Подсказка `Press [F] to Enter Vehicle` видна в 400 см от корпуса; занятая машина подсказку
-    и посадку игнорирует.
+    Без водителя машина стоит на нейтрали + жёсткой парковке (газ 0, рабочий + стояночный тормоз
+    на все 8 колёс, `bParkedNoDriver`), газ не отвечает. Подсказка `Press [F] to Enter Vehicle`
+    видна при `Dist2D ≤ 550` см И `|dZ| ≤ 350` см; занятая машина подсказку и посадку игнорирует.
+    Нет машины в зоне, но она есть на уровне — `Press [R] to Recall to Vehicle`: **R** или
+    повторный **F** мгновенно возвращает игрока в ближайший свободный вездеход (страховка от
+    софтлока у воды). Выход запрещён ТОЛЬКО когда вездеход плывёт (`bIsInWater` И 0 колёс на
+    грунте); мелководье у берега — выход/посадка свободны.
 
 ---
 
