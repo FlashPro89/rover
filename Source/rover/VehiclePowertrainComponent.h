@@ -156,6 +156,11 @@ public:
 	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
 	float ClutchCoupling = 0.f;
 
+	/** Neutral latch set by AVehiclePawn::ExitVehicle (driver stepped out): drive torque is cut,
+	 *  the engine idles decoupled from the wheels and the auto gearbox stops shifting. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Vehicle|Powertrain|State")
+	bool bNeutralGear = false;
+
 	// ------------------------------------------------------------------
 	// Setup
 	// ------------------------------------------------------------------
@@ -211,6 +216,10 @@ public:
 
 	void ToggleCenterDiffLock();
 	void SetCenterDiffLocked(bool bLocked);
+
+	/** Neutral latch for the driver-out state (game-thread single-bool write - the same
+	 *  "atomic-enough toggle" contract as SetLowRange / SetCenterDiffLocked). */
+	void SetNeutral(bool bNeutral);
 
 	void SetTelemetryEnabled(bool bEnabled);
 

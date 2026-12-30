@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "VehiclePawn.h"
+#include "RoverCharacter.h"
 #include "VehicleAxleComponent.h"
 #include "VehicleBuoyancyComponent.h"
 #include "VehicleConfigData.h"
@@ -10,6 +11,7 @@
 #include "VehicleWheelComponent.h"
 
 #include "Camera/CameraComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/LocalPlayer.h"
@@ -46,6 +48,10 @@ constexpr uint8 DebugDrawDepthPriority = SDPG_Foreground;
 // launch slip / auto-hold deadzone): a smaller throttle press counts as a neutral touch.
 constexpr float ThrottleGearGateThreshold = 0.05f;
 
+// Lift of the "Cannot exit - in water" DrawDebugString above the chassis origin (same height
+// convention as the on-foot enter hint).
+constexpr float ExitBlockedHintLiftCm = 220.f;
+
 // The ENTIRE vehicle simulation runs inside AVehiclePawn::AsyncPhysicsTickActor with the FIXED
 // async step from Project Settings (Tick Physics Async = true, Async Fixed Time Step Size =
 // 0.016667 s): DeltaTime is identical on every tick, so the explicit spring / damper math always
@@ -79,6 +85,10 @@ AVehiclePawn::AVehiclePawn()
 	// Buoyancy component (advanced on the PHYSICS thread from AsyncPhysicsTickActor, after the
 	// axle loop): boat-hull pontoons, flow drag and the spinning-wheel paddle thrust.
 	Buoyancy = CreateDefaultSubobject<UVehicleBuoyancyComponent>(TEXT("Buoyancy"));
+
+	// On-foot driver for the F-key enter / exit cycle: spawned once on the first exit, then
+	// reused (hidden inside the rover while seated). Blueprint children may override the class.
+	DriverCharacterClass = ARoverCharacter::StaticClass();
 
 	// 3rd person chase rig.
 	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("CameraBoom"));
@@ -285,6 +295,13 @@ void AVehiclePawn::MoveToPlayerStart(AController* NewController)
 void AVehiclePawn::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+
+	// Staged F-key pawn swap (see ResolvePendingPawnSwap): executed HERE, in the pawn's
+	// TG_PostUpdateWork tick - strictly AFTER the PlayerController finished dispatching input
+	// this frame. A possess fired inside the Enhanced Input callback itself pops the
+	// InputComponent that is mid-dispatch and desyncs the input stack (the on-return total
+	// control loss bug); the same-frame deferral keeps the swap latency at zero visible cost.
+	ResolvePendingPawnSwap();
 
 	// Game thread pipeline: steering smoothing -> control snapshot -> camera -> debug draws.
 	// NO simulation work here: sweeps, suspension/tire forces and the powertrain all run inside
@@ -578,6 +595,272 @@ void AVehiclePawn::PublishControlCommands()
 	PendingControlCommand.SteerNormalized = SteeringInput;
 	PendingControlCommand.bHandbrake = bHandbrakeActive;
 	PendingControlCommand.bAxleDiffLocked = bAxleDiffLocked;
+}
+
+// ---------------------------------------------------------------------------
+// Driver enter / exit (game thread)
+// ---------------------------------------------------------------------------
+
+FVector AVehiclePawn::FindSafeExitLocation() const
+{
+	// Horizontal side axis: GetActorRightVector flattened - on a tilted rover the raw right
+	// vector would push the exit point into the slope.
+	FVector SideAxis = GetActorRightVector();
+	SideAxis.Z = 0.f;
+	SideAxis = SideAxis.IsNearlyZero() ? FVector(0.f, 1.f, 0.f) : SideAxis.GetSafeNormal();
+
+	const FVector Center = GetActorLocation() + FVector(0.f, 0.f, ExitLiftCm);
+	const FVector CandidateLeft = Center - SideAxis * ExitSideOffsetCm;
+	const FVector CandidateRight = Center + SideAxis * ExitSideOffsetCm;
+
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return CandidateLeft;
+	}
+
+	// Driver capsule silhouette for the corridor sweep (ACharacter defaults as the fallback;
+	// the configured class CDO provides the real capsule size).
+	float CapsuleRadius = 34.f;
+	float CapsuleHalfHeight = 88.f;
+	const ARoverCharacter* DriverCDO = DriverCharacterClass ? DriverCharacterClass.GetDefaultObject() : nullptr;
+	if (DriverCDO)
+	{
+		if (const UCapsuleComponent* DriverCapsule = DriverCDO->GetCapsuleComponent())
+		{
+			CapsuleRadius = DriverCapsule->GetUnscaledCapsuleRadius();
+			CapsuleHalfHeight = DriverCapsule->GetUnscaledCapsuleHalfHeight();
+		}
+	}
+
+	// Short sweep along each exit corridor (ECC_Pawn: world geometry blocks, the rover itself
+	// is ignored - only foreign obstacles like rocks count as "occupied").
+	const FCollisionShape CapsuleShape = FCollisionShape::MakeCapsule(CapsuleRadius, CapsuleHalfHeight);
+	FCollisionQueryParams QueryParams(TEXT("RoverExitSweep"), false);
+	QueryParams.AddIgnoredActor(this);
+
+	FHitResult Hit;
+	if (!World->SweepSingleByChannel(Hit, Center, CandidateLeft, FQuat::Identity, ECC_Pawn, CapsuleShape, QueryParams))
+	{
+		return CandidateLeft;
+	}
+	if (!World->SweepSingleByChannel(Hit, Center, CandidateRight, FQuat::Identity, ECC_Pawn, CapsuleShape, QueryParams))
+	{
+		return CandidateRight;
+	}
+
+	// Both corridors blocked: exit on the left anyway - the character movement component
+	// depenetrates the overlap within the first frames (better than a refused exit).
+	UE_LOG(LogTemp, Warning, TEXT("[ROVER] exit: both side corridors blocked, using the left point anyway"));
+	return CandidateLeft;
+}
+
+bool AVehiclePawn::IsExitBlockedByWater() const
+{
+	// Buoyancy->bIsInWater / HullSubmergedPercent are physics-thread POD mirrors - the
+	// sanctioned cross-thread read pattern of this codebase (single POD, "atomic-enough",
+	// the same contract as the wheel state properties read from Tick).
+	if (!bBlockExitWhileInWater || !Buoyancy)
+	{
+		return false;
+	}
+	return Buoyancy->bIsInWater && Buoyancy->HullSubmergedPercent >= ExitBlockSubmersionPercent;
+}
+
+void AVehiclePawn::ExitVehicle()
+{
+	APlayerController* PC = Cast<APlayerController>(Controller);
+	if (!PC)
+	{
+		return; // nobody seated: nothing to exit
+	}
+
+	// A pawn swap is already staged this frame: ignore repeated F presses until Tick executes it.
+	if (bPendingExitPossession || bPendingEnterPossession)
+	{
+		return;
+	}
+
+	// No abandoning a floating rover: the on-foot driver cannot swim, so the exit is refused
+	// with an on-screen reason (same DrawDebugString convention as the enter hint).
+	if (IsExitBlockedByWater())
+	{
+		if (UWorld* World = GetWorld())
+		{
+			DrawDebugString(World, GetActorLocation() + FVector(0.f, 0.f, ExitBlockedHintLiftCm),
+							TEXT("Cannot exit - in water"), nullptr, FColor::Red, 1.f, true);
+		}
+		UE_LOG(LogTemp, Warning,
+			   TEXT("[ROVER] driver: exit blocked - hull %.0f%% submerged (threshold %.0f%%)"),
+			   Buoyancy ? Buoyancy->HullSubmergedPercent : 0.f, ExitBlockSubmersionPercent);
+		return;
+	}
+
+	const FVector ExitLocation = FindSafeExitLocation();
+
+	// Spawn once, reuse afterwards (the cached character stays hidden + non-blocking while
+	// seated inside the rover).
+	ARoverCharacter* Driver = CachedDriverCharacter.Get();
+	if (!Driver)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			UClass* ClassToSpawn = DriverCharacterClass ? DriverCharacterClass.Get() : ARoverCharacter::StaticClass();
+			FActorSpawnParameters SpawnParams;
+			SpawnParams.Owner = this;
+			SpawnParams.SpawnCollisionHandlingOverride =
+				ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButAlwaysSpawn;
+			Driver = World->SpawnActor<ARoverCharacter>(ClassToSpawn, ExitLocation, GetActorRotation(), SpawnParams);
+		}
+	}
+	if (!Driver)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[ROVER] exit: driver character spawn failed, staying seated"));
+		return;
+	}
+	CachedDriverCharacter = Driver;
+
+	// Reactivate the parked body and teleport it to the safe exit point (ResetPhysics zeroes
+	// the residual movement velocities; yaw follows the rover so the driver faces forward).
+	Driver->SetActorHiddenInGame(false);
+	Driver->SetActorEnableCollision(true);
+	Driver->SetActorTickEnabled(true);
+	const FRotator ExitRotation(0.f, GetActorRotation().Yaw, 0.f);
+	Driver->SetActorLocationAndRotation(ExitLocation, ExitRotation, false, nullptr, ETeleportType::ResetPhysics);
+
+	// Park the rover so it cannot drive away without a driver: zeroed inputs, parking brake
+	// (the handbrake channel of the control snapshot) and the gearbox neutral latch. The
+	// unpossessed pawn keeps ticking and keeps publishing this frozen snapshot to the physics
+	// thread - no input component exists to change it until a driver takes the seat again.
+	ThrottleInput = 0.f;
+	BrakeInput = 0.f;
+	RawSteeringInput = 0.f;
+	bHandbrakeActive = true;
+	if (Powertrain)
+	{
+		Powertrain->SetNeutral(true);
+	}
+
+	// Hand control to the character: STAGE the swap (Tick performs it), never possess inside
+	// the input dispatch. Also drop this pawn's own Enhanced Input mapping context so exactly
+	// one context (the character's) is active while on foot - the fallback maps F in BOTH
+	// contexts, and leaving them both registered double-fires the key across the swap.
+	RemoveDefaultMappingContext();
+
+	// Reset stale on-foot state from the previous cycle before the driver takes over.
+	Driver->ClearCachedMoveInput();
+	Driver->RemoveDefaultMappingContext();
+
+	PendingDriverCharacter = Driver;
+	PendingPossessor = PC;
+	bPendingExitPossession = true;
+
+	UE_LOG(LogTemp, Display,
+		   TEXT("[ROVER] driver: exit staged at %s (neutral + parking brake; possess lands next "
+				"tick)"),
+		   *Driver->GetActorLocation().ToString());
+}
+
+void AVehiclePawn::EnterVehicle(ARoverCharacter* Driver)
+{
+	// Only the on-foot player can take the seat: the driver must be currently possessed by a
+	// player controller.
+	APlayerController* PC = Driver ? Cast<APlayerController>(Driver->GetController()) : nullptr;
+	if (!Driver || !PC)
+	{
+		return;
+	}
+
+	// A pawn swap is already staged this frame: ignore repeated F presses until Tick executes it.
+	if (bPendingExitPossession || bPendingEnterPossession)
+	{
+		return;
+	}
+
+	// Park the body inside the rover: invisible, non-blocking, not ticking (so the enter hint
+	// stops drawing). The pose is kept - the next exit teleports anyway.
+	Driver->SetActorHiddenInGame(true);
+	Driver->SetActorEnableCollision(false);
+	Driver->SetActorTickEnabled(false);
+	CachedDriverCharacter = Driver;
+
+	// Drop the on-foot input state: cached WASD axes and the character mapping context must not
+	// leak into the driving session (its F mapping would double-fire next to the rover's own).
+	Driver->ClearCachedMoveInput();
+	Driver->RemoveDefaultMappingContext();
+
+	// The parking-state release (neutral off, handbrake off) is deferred together with the
+	// possess in ResolvePendingPawnSwap, so the rover keeps the frozen parked snapshot until
+	// the driver actually takes the seat (no one-frame slope creep in between).
+	PendingPossessor = PC;
+	bPendingEnterPossession = true;
+
+	UE_LOG(LogTemp, Display, TEXT("[ROVER] driver: seat staged, control hands over next tick"));
+}
+
+void AVehiclePawn::ResolvePendingPawnSwap()
+{
+	if (!bPendingExitPossession && !bPendingEnterPossession)
+	{
+		return;
+	}
+
+	APlayerController* PC = PendingPossessor.Get();
+	if (!PC)
+	{
+		// The requesting controller is gone: drop the staged swap entirely.
+		bPendingExitPossession = false;
+		bPendingEnterPossession = false;
+		PendingDriverCharacter = nullptr;
+		PendingPossessor = nullptr;
+		return;
+	}
+
+	if (bPendingExitPossession)
+	{
+		bPendingExitPossession = false;
+		PendingPossessor = nullptr;
+		if (ARoverCharacter* Driver = PendingDriverCharacter.Get())
+		{
+			PendingDriverCharacter = nullptr;
+			// Possess already retargets the view; SetViewTarget stays explicit for clarity.
+			PC->Possess(Driver);
+			PC->SetViewTarget(Driver);
+
+			UE_LOG(LogTemp, Display, TEXT("[ROVER] driver: exited, control handed to the character"));
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning,
+				   TEXT("[ROVER] driver: staged exit dropped - driver character no longer valid"));
+		}
+		return;
+	}
+
+	// bPendingEnterPossession: release the ExitVehicle parking state exactly when the driver
+	// takes the seat - gearbox back in gear, handbrake channel released, fresh zeroed inputs.
+	bPendingEnterPossession = false;
+	PendingPossessor = nullptr;
+
+	if (Powertrain)
+	{
+		Powertrain->SetNeutral(false);
+	}
+	bHandbrakeActive = false;
+	ThrottleInput = 0.f;
+	BrakeInput = 0.f;
+	RawSteeringInput = 0.f;
+
+	// A fresh chase view: the orbit camera starts behind the rover.
+	CameraOrbitYaw = 0.f;
+	CameraOrbitPitch = 0.f;
+	TimeSinceLastLookInput = 0.f;
+
+	// Control back to the vehicle.
+	PC->Possess(this);
+	PC->SetViewTarget(this);
+
+	UE_LOG(LogTemp, Display, TEXT("[ROVER] driver: seated, control handed to the rover"));
 }
 
 // ---------------------------------------------------------------------------
@@ -907,11 +1190,31 @@ void AVehiclePawn::ApplyDefaultMappingContext()
 	}
 }
 
+void AVehiclePawn::RemoveDefaultMappingContext()
+{
+	APlayerController* PC = Cast<APlayerController>(Controller);
+	if (!PC || !DefaultMappingContext)
+	{
+		return;
+	}
+	if (const ULocalPlayer* LocalPlayer = PC->GetLocalPlayer())
+	{
+		if (UEnhancedInputLocalPlayerSubsystem* Subsystem =
+				LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
+		{
+			// Safe to call during input processing: the subsystem defers the change to the end
+			// of the current ProcessInputStack pass.
+			Subsystem->RemoveMappingContext(DefaultMappingContext);
+		}
+	}
+}
+
 void AVehiclePawn::CreateRuntimeInputFallback()
 {
 	// All assets assigned in the Blueprint child? Nothing to build.
 	if (DefaultMappingContext && ThrottleAction && BrakeAction && SteeringAction && HandbrakeAction && LowRangeToggle &&
-		DiffLockToggle && AxleDiffLockToggle && DebugDrawToggle && CameraToggle && LookAction && GamepadLookAction)
+		DiffLockToggle && AxleDiffLockToggle && DebugDrawToggle && CameraToggle && LookAction && GamepadLookAction &&
+		InteractAction)
 	{
 		return;
 	}
@@ -966,6 +1269,11 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 		CameraToggle = NewObject<UInputAction>(this, TEXT("RuntimeCameraAction"), RF_Transient);
 		CameraToggle->ValueType = EInputActionValueType::Boolean;
 	}
+	if (!InteractAction)
+	{
+		InteractAction = NewObject<UInputAction>(this, TEXT("RuntimeInteractAction"), RF_Transient);
+		InteractAction->ValueType = EInputActionValueType::Boolean;
+	}
 	if (!LookAction)
 	{
 		LookAction = NewObject<UInputAction>(this, TEXT("RuntimeLookAction"), RF_Transient);
@@ -979,7 +1287,8 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 
 	// Keyboard layout: W/S throttle (S brakes while moving, reverse near a standstill),
 	// Space brake, LeftShift handbrake, A/D steering (A negated), L low range, K center diff
-	// lock, J inter-wheel (axle) diff lock, F3 debug telemetry, C camera, mouse look.
+	// lock, J inter-wheel (axle) diff lock, F3 debug telemetry, C camera, F exit vehicle,
+	// mouse look.
 	// Gamepad layout (racing conventions): RT throttle, LT brake/reverse, left stick steering,
 	// right stick camera orbit, R3 camera toggle, A handbrake, D-pad left/right transfer case
 	// toggles, View/Back debug telemetry.
@@ -1008,6 +1317,7 @@ void AVehiclePawn::CreateRuntimeInputFallback()
 	MapKey(AxleDiffLockToggle, EKeys::J, false);
 	MapKey(DebugDrawToggle, EKeys::F3, false);
 	MapKey(CameraToggle, EKeys::C, false);
+	MapKey(InteractAction, EKeys::F, false);
 
 	// Mouse look: raw per-frame deltas into the orbit camera.
 	MapKey(LookAction, EKeys::MouseX, false);
@@ -1074,6 +1384,10 @@ void AVehiclePawn::BindInputActions(UEnhancedInputComponent* Input)
 	if (CameraToggle)
 	{
 		Input->BindAction(CameraToggle, ETriggerEvent::Started, this, &AVehiclePawn::OnCameraToggleStarted);
+	}
+	if (InteractAction)
+	{
+		Input->BindAction(InteractAction, ETriggerEvent::Started, this, &AVehiclePawn::OnInteractStarted);
 	}
 	// Camera orbit: mouse deltas and the gamepad right stick feed the same orbit state.
 	if (LookAction)
@@ -1169,6 +1483,12 @@ void AVehiclePawn::OnCameraToggleStarted(const FInputActionValue& /*Value*/)
 	ToggleCameraView();
 }
 
+void AVehiclePawn::OnInteractStarted(const FInputActionValue& /*Value*/)
+{
+	// F key while seated: step out (spawn / reuse the on-foot driver character).
+	ExitVehicle();
+}
+
 void AVehiclePawn::OnLookTriggered(const FInputActionValue& Value)
 {
 	// Mouse deltas are per-frame pixel counts: no DeltaTime scaling. Mouse Y is negative when
@@ -1232,7 +1552,10 @@ void AVehiclePawn::DrawPawnTelemetry() const
 		FString::Printf(TEXT("Speed %.1f km/h  Wheels %d/%d grounded"), GetSpeedKmh(), GroundedWheels, Axles.Num() * 2);
 	if (Powertrain)
 	{
-		const FString GearText = (Powertrain->CurrentGear == 0) ? TEXT("R") : FString::FromInt(Powertrain->CurrentGear);
+		const FString GearText = Powertrain->bNeutralGear
+									 ? TEXT("N")
+									 : ((Powertrain->CurrentGear == 0) ? TEXT("R")
+																	   : FString::FromInt(Powertrain->CurrentGear));
 		Summary += FString::Printf(
 			TEXT("\nRPM %.0f  Gear %s  Range %s  CenterDiff %s  AxleLock %s"), Powertrain->GetRPM(), *GearText,
 			Powertrain->bLowRange ? TEXT("LOW") : TEXT("HIGH"),

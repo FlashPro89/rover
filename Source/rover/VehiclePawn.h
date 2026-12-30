@@ -8,6 +8,8 @@
 #include "Physics/PhysicsInterfaceDeclares.h"
 #include "VehiclePawn.generated.h"
 
+class ARoverCharacter;
+class APlayerController;
 class UStaticMeshComponent;
 class USpringArmComponent;
 class UCameraComponent;
@@ -37,7 +39,8 @@ class AVehicleWaterBody;
  *    ONCE to the engine-chosen APlayerStart (tags / occupation aware) with a ResetPhysics
  *    teleport + configurable lift; levels without a PlayerStart keep the placed pose.
  *  - Enhanced Input: Throttle, Brake, Steering, Handbrake, LowRangeToggle, DiffLockToggle,
- *    AxleDiffLockToggle, DebugDrawToggle, CameraToggle, Look (mouse) and GamepadLook (right stick).
+ *    AxleDiffLockToggle, DebugDrawToggle, CameraToggle, Look (mouse), GamepadLook (right stick)
+ *    and InteractToggle (F key: exit the vehicle / hand control to the on-foot driver).
  */
 UCLASS()
 class ROVER_API AVehiclePawn : public APawn
@@ -163,6 +166,72 @@ public:
 	float AutoBrakeHoldTorqueNm = 3000.f;
 
 	// ------------------------------------------------------------------
+	// Driver (on-foot character, F key enter / exit)
+	// ------------------------------------------------------------------
+
+	/** Character class spawned on the first exit and reused afterwards. The default is set in
+	 *  the constructor (ARoverCharacter::StaticClass); Blueprint children may override it. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver")
+	TSubclassOf<ARoverCharacter> DriverCharacterClass = nullptr;
+
+	/** Horizontal exit offset from the chassis center to the side exit points, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver",
+			  meta = (ClampMin = "50", UIMin = "100", UIMax = "600", Units = "cm"))
+	float ExitSideOffsetCm = 230.f;
+
+	/** Vertical lift of the exit points above the chassis origin, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver",
+			  meta = (ClampMin = "0", UIMin = "0", UIMax = "300", Units = "cm"))
+	float ExitLiftCm = 90.f;
+
+	/** True: the F-key exit is refused while the hull is floating (Buoyancy reports water and
+	 *  the mean submersion reached ExitBlockSubmersionPercent). The on-foot driver cannot swim,
+	 *  so stepping out of a submerged rover would strand them in the water. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver")
+	bool bBlockExitWhileInWater = true;
+
+	/** Mean hull submersion (0..100%) at / above which the exit is blocked while
+	 *  bBlockExitWhileInWater is true. Shallow fords stay exitable (only wheels / the lowest
+	 *  pontoons splash, the mean stays low); a floating rover is a no-exit zone. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Driver",
+			  meta = (ClampMin = "0", ClampMax = "100", UIMin = "0", UIMax = "100"))
+	float ExitBlockSubmersionPercent = 15.f;
+
+	/** Seat the driver: hide + park the character, hand control back to the vehicle, release the
+	 *  neutral latch and the forced parking brake. */
+	UFUNCTION(BlueprintCallable, Category = "Vehicle|Driver")
+	void EnterVehicle(ARoverCharacter* Driver);
+
+	/** Step out: resolve a swept-safe exit point (left side first, right side as fallback),
+	 *  spawn / reuse the driver character, put the gearbox in neutral + parking brake and hand
+	 *  control to the character. The possession itself is STAGED (see ResolvePendingPawnSwap):
+	 *  it must never run inside the Enhanced Input dispatch. Refused while the hull is
+	 *  floating (IsExitBlockedByWater). */
+	UFUNCTION(BlueprintCallable, Category = "Vehicle|Driver")
+	void ExitVehicle();
+
+	/** True while a player controller is seated (possession-based: also true for the initial
+	 *  auto-possess before the very first exit). */
+	UFUNCTION(BlueprintPure, Category = "Vehicle|Driver")
+	bool HasDriver() const
+	{
+		return Controller != nullptr;
+	}
+
+	/** The character currently parked inside the rover (hidden while seated), null until the
+	 *  first exit spawned it. */
+	UFUNCTION(BlueprintPure, Category = "Vehicle|Driver")
+	ARoverCharacter* GetParkedDriverCharacter() const
+	{
+		return CachedDriverCharacter;
+	}
+
+	/** True when the F-key exit is currently refused: the hull is in water with the mean
+	 *  submersion at / above ExitBlockSubmersionPercent (bBlockExitWhileInWater gate). */
+	UFUNCTION(BlueprintPure, Category = "Vehicle|Driver")
+	bool IsExitBlockedByWater() const;
+
+	// ------------------------------------------------------------------
 	// Camera rig
 	// ------------------------------------------------------------------
 
@@ -230,6 +299,11 @@ public:
 	/** Bool: pressed - toggle between the 3rd person and the wheel close-up camera. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
 	TObjectPtr<UInputAction> CameraToggle = nullptr;
+
+	/** Bool: pressed - exit the vehicle (F key in the runtime fallback; the on-foot character
+	 *  uses its own interact action to enter). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
+	TObjectPtr<UInputAction> InteractAction = nullptr;
 
 /** Axis2D (raw mouse deltas): X = yaw delta, Y = pitch delta. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle|Input")
@@ -379,6 +453,48 @@ private:
 	void RefreshWaterBodies();
 
 	// ------------------------------------------------------------------
+	// Driver enter / exit (game thread)
+	// ------------------------------------------------------------------
+
+	/** Cached on-foot driver character: spawned on the first exit, hidden + non-blocking while
+	 *  seated inside the rover. */
+	UPROPERTY(Transient)
+	TObjectPtr<ARoverCharacter> CachedDriverCharacter = nullptr;
+
+	// ------------------------------------------------------------------
+	// Staged pawn swap (F-key enter / exit)
+	// ------------------------------------------------------------------
+
+	/** Pending control handoff flags. AController::Possess pops the InputComponent that is
+	 *  CURRENTLY dispatching input and pushes the new pawn's component in the middle of
+	 *  UPlayerInput::ProcessInputStack - the classic "second possess kills all input" desync.
+	 *  ExitVehicle / EnterVehicle therefore only stage the swap; Tick() performs it. Tick runs
+	 *  in TG_PostUpdateWork, strictly AFTER the PlayerController's input pass of this frame,
+	 *  so the staged possess always lands outside the input dispatch. */
+	bool bPendingExitPossession = false;
+
+	bool bPendingEnterPossession = false;
+
+	/** Player controller that requested the staged swap (exit: moved onto the driver;
+	 *  enter: moved back onto this rover). */
+	TWeakObjectPtr<APlayerController> PendingPossessor = nullptr;
+
+	/** Driver character staged by ExitVehicle, resolved when the swap runs. */
+	TWeakObjectPtr<ARoverCharacter> PendingDriverCharacter = nullptr;
+
+	/** Executes the staged possess + SetViewTarget (game thread, Tick). */
+	void ResolvePendingPawnSwap();
+
+	/** Remove this pawn's mapping context from the local player subsystem (mirrors
+	 *  ApplyDefaultMappingContext; called when handing control to the on-foot driver). */
+	void RemoveDefaultMappingContext();
+
+	/** Best-effort safe exit point, cm: a short capsule sweep along the left exit corridor first
+	 *  (ECC_Pawn, the rover itself is ignored), then the right corridor; if both sides are
+	 *  blocked the left point is returned anyway (movement depenetration resolves the overlap). */
+	FVector FindSafeExitLocation() const;
+
+	// ------------------------------------------------------------------
 	// Game thread pipeline helpers
 	// ------------------------------------------------------------------
 
@@ -495,6 +611,9 @@ private:
 
 	void OnDebugDrawToggleStarted(const FInputActionValue& Value);
 	void OnCameraToggleStarted(const FInputActionValue& Value);
+
+	/** F key: exit the vehicle (spawn / reuse the on-foot driver character). */
+	void OnInteractStarted(const FInputActionValue& Value);
 
 	void OnLookTriggered(const FInputActionValue& Value);
 

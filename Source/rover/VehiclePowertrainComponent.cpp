@@ -174,6 +174,19 @@ void UVehiclePowertrainComponent::ToggleCenterDiffLock()
 	SetCenterDiffLocked(!bCenterDiffLocked);
 }
 
+void UVehiclePowertrainComponent::SetNeutral(bool bNeutral)
+{
+	if (bNeutralGear == bNeutral)
+	{
+		return;
+	}
+	bNeutralGear = bNeutral;
+	// Rare game-thread event (F-key exit / enter): logged like the other gearbox events so the
+	// neutral latch is observable in PIE.
+	UE_LOG(LogTemp, Warning, TEXT("[ROVER] gearbox: %s"),
+		   bNeutral ? TEXT("NEUTRAL (no driver, parking brake on)") : TEXT("in gear (driver seated)"));
+}
+
 void UVehiclePowertrainComponent::SetTelemetryEnabled(bool bEnabled)
 {
 	bDrawTelemetry = bEnabled;
@@ -190,8 +203,10 @@ void UVehiclePowertrainComponent::UpdatePowertrain(float DeltaTime)
 		return;
 	}
 
-	// Smooth the throttle input (negative values request reverse).
-	const float TargetThrottle = FMath::Clamp(RawThrottle, -1.f, 1.f);
+	// Smooth the throttle input (negative values request reverse). Neutral (driver out) forces
+	// a zero demand: the engine idles and no launch slip can appear no matter what stale input
+	// state was left behind by the previous driver.
+	const float TargetThrottle = bNeutralGear ? 0.f : FMath::Clamp(RawThrottle, -1.f, 1.f);
 	CurrentThrottle =
 		FMath::FInterpTo(CurrentThrottle, TargetThrottle, DeltaTime, GetEngineConfig().ThrottleResponseSpeed);
 
@@ -208,6 +223,18 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 {
 	const UVehicleEngineData& Engine = GetEngineConfig();
 	const UVehicleTransmissionData& Trans = GetTransmissionConfig();
+
+	// Neutral (driver out): the engine is decoupled from the wheels - it just decays to idle,
+	// no launch slip and no torque of any kind reaches the driveline.
+	if (bNeutralGear)
+	{
+		bClutchSlipping = false;
+		ClutchCoupling = ClutchCouplingMin;
+		CurrentRPM = FMath::FInterpTo(CurrentRPM, Engine.IdleRPM, DeltaTime, Engine.RPMInterpolationSpeed);
+		CurrentRPM = FMath::Clamp(CurrentRPM, Engine.IdleRPM, Engine.MaxRPM);
+		CurrentEngineTorqueNm = 0.f;
+		return;
+	}
 
 	// Torque production follows the throttle in the direction of the ENGAGED gear: forward gears
 	// use positive throttle, reverse uses the magnitude of the negative throttle (the negative
@@ -288,6 +315,13 @@ void UVehiclePowertrainComponent::UpdateEngineRPM(float DeltaTime)
 
 void UVehiclePowertrainComponent::UpdateGearing(float DeltaTime)
 {
+	// Neutral (driver out): freeze the gearbox state - no direction changes, no up/down shifts,
+	// no auto brake hold updates; the parking brake owns the rover until a driver takes a seat.
+	if (bNeutralGear)
+	{
+		return;
+	}
+
 	const UVehicleTransmissionData& Trans = GetTransmissionConfig();
 	if (!Trans.bAutoGearbox || Trans.GearRatios.Num() == 0)
 	{
@@ -377,6 +411,19 @@ void UVehiclePowertrainComponent::DistributeDriveTorque(float /*DeltaTime*/)
 	const int32 AxleCount = DrivenAxles.Num();
 	if (AxleCount == 0)
 	{
+		return;
+	}
+
+	// Neutral (driver out): zero drive torque on every driven axle.
+	if (bNeutralGear)
+	{
+		for (UVehicleAxleComponent* Axle : DrivenAxles)
+		{
+			if (Axle)
+			{
+				Axle->SetDriveTorque(0.f);
+			}
+		}
 		return;
 	}
 
@@ -498,7 +545,8 @@ void UVehiclePowertrainComponent::DrawDebugTelemetry() const
 		return;
 	}
 
-	const FString GearText = (CurrentGear == 0) ? TEXT("R") : FString::FromInt(CurrentGear);
+	const FString GearText = bNeutralGear ? TEXT("N")
+										  : ((CurrentGear == 0) ? TEXT("R") : FString::FromInt(CurrentGear));
 	// Anchor on the INTERPOLATED chassis component transform (the engine interpolates it at the
 	// render rate under Tick Physics Async) - never on the solver body or physics-thread caches,
 	// which step at the fixed 60 Hz tick and made the label jump at speed. TestBaseActor stays

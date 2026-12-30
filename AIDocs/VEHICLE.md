@@ -13,6 +13,7 @@
 | Файл | Назначение |
 |---|---|
 | `VehiclePawn.h/.cpp` | `AVehiclePawn` — пешка: шасси, камеры, ввод, руление (сглаживание на GT), тормоза; `AsyncPhysicsTickActor` — вся симуляция на physics thread (60 Гц) |
+| `RoverCharacter.h/.cpp` | `ARoverCharacter` — пешка от 3-го лица «пешком»: WASD/мышь/прыжок (runtime-фолбэк инпута), клавиша **F** — поиск ближайшего `AVehiclePawn` (радиус 400 см) и посадка; подсказка `Press [F] to Enter Vehicle` над машиной (п. 3.7) |
 | `VehiclePowertrainComponent.h/.cpp` | `UVehiclePowertrainComponent` — двигатель, КПП, раздатка, межосевой дифференциал (game thread) |
 | `VehicleAxleComponent.h/.cpp` | `UVehicleAxleComponent` — ось: пара колёс, Ackermann, связь подвески, межколёсный дифференциал |
 | `VehicleWheelComponent.h/.cpp` | `UVehicleWheelComponent` — колесо: свип, пружина/демпфер, продольные силы, боковой stick-якорь покоя, визуал |
@@ -176,13 +177,13 @@ yaw-only разворот и лифт `SpawnHeightOffsetCm`. Нет PlayerStart 
 | `SteerSpeedDegPerS` / `SteerReturnSpeedDegPerS` | 120 / 180 | Отзывчивость руля, °/с |
 | `ServiceBrakeTorqueNm` / `HandbrakeTorqueNm` | 3000 / 5000 | На колесо, Н·м |
 | `WheelCameraAxleIndex` | 0 | Какая ось в close-up камере (следит за левым колесом) |
-| `DefaultMappingContext` + 9 InputActions | null | Опционально; иначе runtime-фолбэк (ниже) |
+| `DefaultMappingContext` + 12 InputActions | null | Опционально; иначе runtime-фолбэк (ниже) |
 | `bShowDebugTelemetry` | false | F3 в рантайме |
 | `bSpawnAtPlayerStart` / `SpawnHeightOffsetCm` | true / 25 | false — не переносить на PlayerStart; лифт над точкой спавна, см |
 
 Клавиши runtime-фолбэка: **W/S** газ (S = назад), **Space** тормоз, **A/D** руль,
 **LShift** ручник, **L** понижайка, **K** межосевая блокировка, **J** межколёсная блокировка,
-**F3** телеметрия, **C** камера.
+**F3** телеметрия, **C** камера, **F** выход из машины (п. 3.7).
 
 ### 3.2 `UVehiclePowertrainComponent`
 
@@ -230,6 +231,7 @@ reverse-as-brake получил гейт по включённой переда�
 | `ClutchCouplingMin` | 0.25 | Пол сцепления в глубоком стопе (минимальная доля передаваемого момента) |
 | `TorqueConverterStallMult` | 1.6 | Множитель момента гидротрансформатора в стопе → ×1.0 при блокировке |
 | `bClutchSlipping` / `ClutchCoupling` (state) | false / 0 | Активный режим трогания / текущее сцепление 0..1 (Transient, BlueprintReadOnly) |
+| `SetNeutral(bool)` / `bNeutralGear` (state) | false | Нейтраль «водитель вышел» (F-цикл, п. 3.7): тяга 0 на все оси, мотор на холостых без launch-slip, шифты заморожены (Transient, BlueprintReadOnly) |
 
 ### 3.3 `UVehicleAxleComponent`
 
@@ -470,6 +472,57 @@ WorldWaterBodies, Axles)` — physics thread, шаг 6 async-тика (посл�
 `BUOYANCY IN WATER hull 37% submerged`. Для HUD/BP — `bIsInWater` и `HullSubmergedPercent`
 (Transient, BlueprintReadOnly, POD-мирроры physics thread).
 
+### 3.7 `ARoverCharacter` — пешком и клавиша **F** (посадка/высадка)
+
+Пешка от 3-го лица (`ACharacter`): `CameraBoom` (`TargetArmLength = 350`, `bUsePawnControlRotation`)
++ `FollowCamera`. Тела под капсулой нет (скелет-мешей в проекте нет, `Content/` из кода не пишется) —
+видимая подставка: статический куб движка `/Engine/BasicShapes/Cube` (NoCollision, масштаб под
+капсулу 34/88). Раскладка персонажа — тот же runtime-фолбэк Enhanced Input, что и на пешке
+(инпут-ассеты можно не создавать; контексты пешки и персонажа независимы: клавиша бьётся в экшен
+только того актора, которым владеет PC).
+
+| UPROPERTY | Дефолт | Примечание |
+|---|---|---|
+| `InteractRadiusCm` | 400 | Радиус поиска ближайшего `AVehiclePawn` и появления подсказки |
+| `MouseLookSensitivity` | 0.25 | °/пиксель мыши (`AddControllerYaw/Pitch`) |
+| `MoveForwardAction` / `MoveRightAction` / `LookAction` / `JumpAction` / `InteractAction` | null | Опционально; иначе runtime-фолбэк: **W/S** вперёд, **A/D** стрейф (негативы), мышь, **Space** прыжок, **F** посадка |
+
+В `Tick` персонаж ищет ближайший **свободный** `AVehiclePawn` (`HasDriver()` = `Controller != nullptr`)
+в радиусе `InteractRadiusCm` и вешает над кузовом `DrawDebugString`
+`"Press [F] to Enter Vehicle"` (+220 см, TestBaseActor = nullptr, Duration = 0 — по общему
+соглашению телеметрии). **F** → `Vehicle->EnterVehicle(this)`.
+
+**Цикл по F:**
+
+- **Выход** (`AVehiclePawn::ExitVehicle`, биндинг **F** на пешке, `InteractAction`):
+  1. Безопасная точка (`FindSafeExitLocation`): слева от кузова
+     `GetActorLocation() − Right · ExitSideOffsetCm (230) + Z ExitLiftCm (90)`; Right —
+     **горизонтальная** ось кузова (не заваливается на склонах). Короткий свип капсулы персонажа
+     (размер — из CDO `DriverCharacterClass`, фолбэк 34/88) по каналу `ECC_Pawn` от центра кузова
+     к точке (сама пешка игнорируется) — занято скалой: та же проверка **справа**; обе стороны
+     заняты — выход всё равно слева (депенетрация movement-компонента). Тюнинг: `ExitSideOffsetCm`,
+     `ExitLiftCm` (Vehicle|Driver).
+  2. Персонаж спавнится **один раз** (`DriverCharacterClass`, дефолт `ARoverCharacter::StaticClass()`,
+     `AdjustIfPossibleButAlwaysSpawn`) и дальше переиспользуется (`CachedDriverCharacter`,
+     UPROPERTY(Transient)): включаются видимость/коллизия/тик, телепорт `ETeleportType::ResetPhysics`
+     в точку выхода, yaw = yaw кузова.
+  3. Машина паркуется: `ThrottleInput/BrakeInput/RawSteeringInput = 0`, `bHandbrakeActive = true`
+     (стояночный через снапшот команд на ручниковые оси), `Powertrain->SetNeutral(true)`; затем
+     `PC->Possess(Driver)` + `SetViewTarget(Driver)`. Беспилотный павн продолжает GT-тик и публикует
+     замороженный нулевой снапшот с ручником — никуда не уедет.
+
+- **Посадка** (`AVehiclePawn::EnterVehicle`): персонаж прячется (`SetActorHiddenInGame(true)`,
+  `SetActorEnableCollision(false)`, `SetActorTickEnabled(false)`) и кэшируется; орбита камеры
+  сбрасывается; `Powertrain->SetNeutral(false)`, `bHandbrakeActive = false` (снятие принудительной
+  блокировки) → `PC->Possess(vehicle)`.
+
+Нейтраль — game-thread одиночный bool (`bNeutralGear`), тот же «atomic-enough» контракт, что у
+`bLowRange`/`bCenterDiffLocked`: в `UpdateGearing` шифты/auto-hold заморожены, в `UpdateEngineRPM`
+мотор отвязан от колёс (цель — IdleRPM, `bClutchSlipping = false`, момент 0), в
+`DistributeDriveTorque` тяга на все оси = 0, плюс газ форсируется в ноль в `UpdatePowertrain`.
+Телеметрия показывает `Gear N`. Для HUD/BP: `HasDriver()`, `GetParkedDriverCharacter()` (пешка),
+`bNeutralGear` (powertrain).
+
 ---
 
 ## 4. Дефолты из коробки (`VehicleConfigData`)
@@ -541,6 +594,11 @@ ARB 1200, тормоз 3000 / ручник 5000 Н·м, руль 120/180 °/с, 
     рулевой оси (`WheelPaddleThrustScale`) — в воде рулим выворотом колёс и газом, как на
     гребном колесе. `WheelPaddleThrustScale = 0` — чистая баржа без гребли. В брод по колёса
     тяга добавляется к обычному сцеплению с грунтом (буксующие в воде колёса помогают).
+16. **Выход/посадка по F** (п. 3.7): первый выход спавнит `ARoverCharacter` слева от кузова
+    (право — если слева занято, свип по `ECC_Pawn`), повторные — переиспользуют скрытого персонажа.
+    Без водителя машина стоит на нейтрали + стояночном (телеметрия `Gear N`), газ не отвечает.
+    Подсказка `Press [F] to Enter Vehicle` видна в 400 см от корпуса; занятая машина подсказку
+    и посадку игнорирует.
 
 ---
 
