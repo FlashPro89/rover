@@ -55,6 +55,20 @@ constexpr float LateralStickBlendBandCmPerS = 40.0f;
 // this FInterpTo rate (1/s), so re-entry into rest never starts from a stale anchor position
 // (the anchor is only READ in rest mode - this rate merely shapes the transition band).
 constexpr float LateralStickAnchorChaseRate = 15.0f;
+// Longitudinal stick anchor (static parking grip): contact speed (cm/s along the rolling axis)
+// below which a BRAKED, grounded, loaded wheel pins the virtual tread imprint to the world.
+// Deliberately tighter than the lateral rest band (60 cm/s): the parking hold must only engage
+// once the rover has genuinely stopped along its rolling axis, never while it still visibly
+// rolls to a stop.
+constexpr float LongitudinalAnchorRestSpeedCmPerS = 15.0f;
+// Brake channel engagement (N*m) that counts as "a brake is holding this wheel" for the parking
+// anchor: the service brake (BrakeTorqueNm), or the axle's handbrake channel (HandbrakeTorqueNm,
+// which merges the parking handbrake AND the automatic brake hold). Same semantics as
+// BrakeHoldTorqueNm above, at the firmer 0.1 N*m floor of the parking-hold spec.
+constexpr float LongitudinalAnchorBrakeTorqueNm = 0.1f;
+// Signed throttle command magnitude (abs, -1..1) that frees the parking anchor: any real pedal
+// press must release the hold instantly, before the powertrain even builds torque.
+constexpr float LongitudinalAnchorThrottleThreshold = 0.02f;
 
 // Damper blow-off limit (cm/s): clamps the damper velocity so that spawn / teleport spikes
 // cannot inject a destructive force spike; at such speeds the bump stop dominates anyway.
@@ -426,10 +440,11 @@ void UVehicleWheelComponent::ResetDamperDelta()
 	LastSuspensionLengthCm = SuspensionLengthCm;
 	LastCompressionVelocityCmPerS = 0.f;
 	bFreezeDamperNextSubstep = true;
-	// The lateral stick anchor is position bookkeeping too: drop it so the next rest tick
-	// re-pins at the fresh contact instead of snapping a phantom deflection into the brush
-	// spring after a pause / Alt+Tab gap.
+	// The stick anchors are position bookkeeping too: drop them so the next rest tick re-pins
+	// at the fresh contact instead of snapping a phantom deflection into the brush springs
+	// after a pause / Alt+Tab gap.
 	bLateralStickAnchorValid = false;
+	bHasLongitudinalAnchor = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -794,12 +809,95 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 			LateralStickDeflectionCm = 0.f;
 		}
 
+		// ---------------------------------------------------------------
+		// Longitudinal stick anchor (static parking grip): the brake force and the kinetic
+		// patch friction both fade with speed around a standstill (soft brake sign / slip
+		// ratio), so on a grade they balanced gravity at a small NONZERO creep speed - a
+		// braked rover crawled downhill at a constant few tenths of km/h. While the wheel is
+		// grounded, loaded, nearly at rest along the rolling axis and a brake channel holds it
+		// (the service brake, or the axle handbrake channel that merges the parking brake and
+		// the automatic brake hold), pin a virtual tread imprint (LongitudinalAnchorWorld) to
+		// the world and restore the longitudinal deflection with the same soft spring-damper
+		// tread brush as the lateral anchor. Below the grip ceiling the hold exactly balances
+		// the slope component of gravity: a braked rover stands absolutely still (0 cm/s, no
+		// creep). Beyond the ceiling (ice, over-steep grade) the anchor is DROPPED - not
+		// dragged like the lateral one - and the wheel honestly transitions into the kinetic
+		// sliding regime of this substep.
+		// ---------------------------------------------------------------
+		const bool bServiceBrakeHoldsWheel = BrakeTorqueNm > LongitudinalAnchorBrakeTorqueNm;
+		const bool bHandbrakeChannelHoldsWheel = HandbrakeTorqueNm > LongitudinalAnchorBrakeTorqueNm;
+		const bool bAnyBrakeHoldsWheel = bServiceBrakeHoldsWheel || bHandbrakeChannelHoldsWheel;
+		const bool bThrottleDemandsMotion = FMath::Abs(ThrottleCommand) > LongitudinalAnchorThrottleThreshold;
+		const bool bLongitudinalRestBand = FMath::Abs(SpeedAlongRollCmS) < LongitudinalAnchorRestSpeedCmPerS;
+		// Anchor lifecycle (physics-thread state): pin on the first braked rest tick; drop on a
+		// throttle demand or released brakes - the wheel must roll freely the moment the driver
+		// asks for torque or lets go of the brake. Saturation drops it in the hold branch below.
+		if (bHasLongitudinalAnchor && (!bAnyBrakeHoldsWheel || bThrottleDemandsMotion))
+		{
+			bHasLongitudinalAnchor = false;
+		}
+		else if (!bHasLongitudinalAnchor && bLongitudinalRestBand && bAnyBrakeHoldsWheel &&
+				 !bThrottleDemandsMotion)
+		{
+			LongitudinalAnchorWorld = ContactPoint;
+			bHasLongitudinalAnchor = true;
+		}
+
+		bLongitudinalStickEngaged = false;
+		LongitudinalStickDeflectionCm = 0.f;
+		if (bHasLongitudinalAnchor)
+		{
+			// Longitudinal deflection of the contact patch away from the pinned anchor, along
+			// the steered wheel forward axis, cm.
+			const float LongitudinalDeflectionCm =
+				FVector::DotProduct(ContactPoint - LongitudinalAnchorWorld, ForwardWorld);
+			// Same dt-aware stability clamps + implicit denominator as the lateral stick brush
+			// (both anchors share UVehicleWheelData::StickStiffnessNPerCm /
+			// StickDampingNPerCmPerS): the brush is an explicit spring-damper on the solver
+			// body, so aggressive Blueprint tuning must not vibrate a parked rover.
+			const float StickStiffnessUsed = FMath::Min(Cfg.StickStiffnessNPerCm, SpringRateLimitTotal);
+			const float StickDampingUsed = FMath::Min(Cfg.StickDampingNPerCmPerS, DamperRateLimit);
+			const float StickDenominator =
+				1.0f + (StickDampingUsed * SafeDt + StickStiffnessUsed * SafeDt * SafeDt) / (MassKg * 100.0f);
+			// Spring on the parked deflection + damper on the residual creep speed along the
+			// rolling axis (the brake force already faded to near zero here, so this hold is
+			// the only remaining static-friction channel at the patch).
+			const float LongitudinalStickDemandN =
+				(-StickStiffnessUsed * LongitudinalDeflectionCm - StickDampingUsed * SpeedAlongRollCmS) /
+				StickDenominator;
+
+			// Coulomb breakaway: the tread can never pull harder than mu * LongitudinalGripScale
+			// * NormalLoadN allows (mu = the POD CurrentSurfaceFriction from the contact-patch
+			// UPhysicalMaterial; LongitudinalGripN IS that ceiling): ice breaks the hold almost
+			// immediately, rock holds it far past the slope it used to.
+			if (FMath::Abs(LongitudinalStickDemandN) > LongitudinalGripN)
+			{
+				// Saturated: drop the pin (honest breakaway into the kinetic regime of this
+				// substep). The next braked rest tick re-pins at the drifted contact - the
+				// honest stick-slip crawl of a locked wheel on ice.
+				bHasLongitudinalAnchor = false;
+			}
+			else
+			{
+				// Static hold inside the grip ceiling: contribute the demand straight into the
+				// longitudinal tire force (the friction circle below clamps and shares it with
+				// the lateral brush). Its ground reaction torque lands on the wheel spin
+				// integration below; the brake lock gates keep a held wheel pinned at rest.
+				RequestedForceN += LongitudinalStickDemandN;
+				bLongitudinalStickEngaged = true;
+				LongitudinalStickDeflectionCm = LongitudinalDeflectionCm;
+			}
+		}
+
 		// Contact regime of this substep for the spin integration below: the patch SLIDES when
 		// the longitudinal demand (or the combined demand) exceeds the friction circle, or
 		// when the rim-vs-ground slip itself broke the stick zone (kinetic friction regime
 		// above) - a wheel cannot report stick while its tread measurably slides over the
-		// surface.
-		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN || !bInStickZone;
+		// surface. EXCEPTION - the longitudinal parking anchor: while it holds the wheel inside
+		// the grip ceiling the patch is in true STATIC friction (the brake-pinned wheel sits at
+		// zero slip speed too), so the regime reports stick instead of slide.
+		bContactSliding = FMath::Abs(RequestedForceN) > LongitudinalGripN ||
+						  (!bInStickZone && !bLongitudinalStickEngaged);
 		AppliedForceN = FMath::Clamp(RequestedForceN, -LongitudinalGripN, LongitudinalGripN);
 		const float LateralSaturationSpeed = FMath::Max(Cfg.LateralGripSpeedCmPerS, 1.f);
 		// Viscous lateral tire model blended with the stick brush: at a standstill the anchor
@@ -832,12 +930,16 @@ void UVehicleWheelComponent::SimulateSuspension(float FixedDeltaTime,
 	}
 	else
 	{
-		// Airborne or unloaded: the pinned lateral stick anchor is stale - drop it so the first
-		// rest tick on fresh ground re-pins at the new contact instead of snapping a phantom
-		// deflection spike into the brush spring (no grip without a ground reaction anyway).
+		// Airborne or unloaded: the pinned stick anchors are stale - drop them so the first
+		// braked rest tick on fresh ground re-pins at the new contact instead of snapping a
+		// phantom deflection spike into the brush springs (no grip without a ground reaction
+		// anyway; a hanging wheel must also spin up freely under throttle).
 		bLateralStickAnchorValid = false;
 		bLateralStickEngaged = false;
 		LateralStickDeflectionCm = 0.f;
+		bHasLongitudinalAnchor = false;
+		bLongitudinalStickEngaged = false;
+		LongitudinalStickDeflectionCm = 0.f;
 	}
 
 	// ---------------------------------------------------------------
@@ -1123,6 +1225,18 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 						DebugDrawDepthPriority, 1.f);
 	}
 
+	// Longitudinal stick anchor (static parking grip): visualize the deflection of the BRAKED
+	// contact patch away from the pinned world anchor while the parking hold is engaged (a
+	// braked rover standing on a grade) - the line length IS the tread shear, its growth means
+	// the ceiling mu * Load is near (drop / honest slide next).
+	if (bLongitudinalStickEngaged)
+	{
+		DrawDebugLine(World, Contact, LongitudinalAnchorWorld, FColor::Orange, false, -1.f,
+					  DebugDrawDepthPriority, 2.f);
+		DrawDebugSphere(World, LongitudinalAnchorWorld, 4.f, 8, FColor::Orange, false, -1.f,
+						DebugDrawDepthPriority, 1.f);
+	}
+
 	// Sweep visualization (same no-depth-test priority): the full sweep axis (rest length plus the
 	// wheel-radius surplus, matching UpdateSuspensionSweep), the tire footprint shape and the
 	// actual rolling-radius tire circle at the current wheel center.
@@ -1166,6 +1280,10 @@ void UVehicleWheelComponent::DrawDebugTelemetry() const
 	if (bLateralStickEngaged)
 	{
 		RegimeText += FString::Printf(TEXT(" +anchor %.1fcm"), LateralStickDeflectionCm);
+	}
+	if (bLongitudinalStickEngaged)
+	{
+		RegimeText += FString::Printf(TEXT(" +park %.1fcm"), LongitudinalStickDeflectionCm);
 	}
 	DrawDebugString(World, Contact + FVector(0.f, 0.f, 15.f),
 					FString::Printf(TEXT("Comp %d%%  Load %.0fN  mu %.2f  W %.1f  slip %.1f  %s"),

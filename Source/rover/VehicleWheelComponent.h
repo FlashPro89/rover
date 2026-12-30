@@ -46,6 +46,13 @@ namespace Chaos
  *    capped at mu * NormalLoad with the anchor dragging behind the wheel on saturation (honest
  *    breakaway). A rover parked across a slope stands still on dry ground and slides smoothly
  *    on ice / over-steep grades instead of creeping sideways through pure viscous damping.
+ *  - Longitudinal stick anchor (parking hold): while grounded, loaded, braked (service brake /
+ *    handbrake / auto-hold channel) and nearly at rest along the rolling axis a second virtual
+ *    tread imprint is pinned to the world; the same soft spring-damper brush restores the
+ *    longitudinal deflection, capped at mu * NormalLoad. Below the ceiling a braked rover stands
+ *    absolutely still on a grade (0 cm/s, no downhill creep); beyond it the anchor is DROPPED
+ *    and the wheel honestly slides (ice / over-steep grades). Throttle demand, released brakes
+ *    or liftoff free the wheel instantly.
  *  - Visual tire mesh moved along a virtual swing-arm arc with natural camber tilt.
  *  - Physical material query under the contact patch for friction and rolling resistance.
  *
@@ -387,10 +394,23 @@ private:
 	FVector LateralStickAnchorWorld = FVector::ZeroVector;
 	bool bLateralStickAnchorValid = false;
 
+	// Longitudinal stick anchor (static parking grip, physics thread only): world-space pin of
+	// the BRAKED contact patch. Valid=false while airborne / unloaded / under throttle / with
+	// the brakes released / after a saturation breakaway / after a ResetDamperDelta recovery -
+	// the next braked rest tick re-pins it at the fresh contact point.
+	FVector LongitudinalAnchorWorld = FVector::ZeroVector;
+	bool bHasLongitudinalAnchor = false;
+
 	// Stick-anchor diagnostics refreshed per substep (physics thread writes, game-thread debug
 	// draw reads the PODs): anchor engagement flag + current lateral deflection, cm.
 	bool bLateralStickEngaged = false;
 	float LateralStickDeflectionCm = 0.f;
+
+	// Longitudinal stick-anchor diagnostics refreshed per substep (physics thread writes,
+	// game-thread debug draw reads the PODs): parking-hold engagement flag + current
+	// longitudinal deflection, cm.
+	bool bLongitudinalStickEngaged = false;
+	float LongitudinalStickDeflectionCm = 0.f;
 
 	// Mirrored tire visual (right side of an axle): UpdateVisualTransform yaws the shared tire
 	// mesh 180 deg around its own vertical axis so the molded outward face points outwards.
